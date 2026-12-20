@@ -24,6 +24,14 @@ enum PlanScope: String, CaseIterable, Identifiable {
     case yearly  = "年度"
 
     var id: String { rawValue }
+
+    var storageKeyPrefix: String {
+        switch self {
+        case .daily:   return "daily"
+        case .monthly: return "monthly"
+        case .yearly:  return "yearly"
+        }
+    }
 }
 
 struct StatsView: View {
@@ -82,6 +90,7 @@ struct StatsView: View {
     // Editing & Deletion
     @State private var editingSession: WorkSession? = nil
     @State private var sessionToDelete: WorkSession? = nil
+    @State private var sessionsToDeleteGroup: [WorkSession] = []
 
     
     // Folding & Sorting
@@ -251,19 +260,36 @@ struct StatsView: View {
         }
 
         .confirmationDialog(
-            "确定要删除这条记录吗？",
+            sessionsToDeleteGroup.count > 1 ? "确定要删除这 \(sessionsToDeleteGroup.count) 条合并记录吗？" : "确定要删除这条记录吗？",
             isPresented: Binding(
-                get: { sessionToDelete != nil },
-                set: { if !$0 { sessionToDelete = nil } }
+                get: { sessionToDelete != nil || !sessionsToDeleteGroup.isEmpty },
+                set: {
+                    if !$0 {
+                        sessionToDelete = nil
+                        sessionsToDeleteGroup = []
+                    }
+                }
             ),
             titleVisibility: .visible
         ) {
             Button("删除", role: .destructive) {
-                if let s = sessionToDelete { deleteSession(s) }
+                if !sessionsToDeleteGroup.isEmpty {
+                    deleteSessions(sessionsToDeleteGroup)
+                    sessionsToDeleteGroup = []
+                } else if let s = sessionToDelete {
+                    deleteSession(s)
+                    sessionToDelete = nil
+                }
             }
-            Button("取消", role: .cancel) {}
+            Button("取消", role: .cancel) {
+                sessionToDelete = nil
+                sessionsToDeleteGroup = []
+            }
         } message: {
-            if let s = sessionToDelete {
+            if !sessionsToDeleteGroup.isEmpty {
+                let totalSecs = sessionsToDeleteGroup.reduce(0.0) { $0 + $1.durationSecs }
+                Text("共 \(sessionsToDeleteGroup.count) 段，合计 \(formatDuration(totalSecs))")
+            } else if let s = sessionToDelete {
                 Text("\(formatDuration(s.durationSecs)) 的 \(s.isManual ? "手动记录" : "专注段")")
             }
         }
@@ -949,16 +975,43 @@ struct StatsView: View {
                 
                 Spacer()
                 
-                if isLoadingAI {
+                if isLoadingAI || isSavingDraft {
                     ProgressView().controlSize(.small)
                 } else {
-                    Button(action: generateAISummaryToDraft) {
-                        Label("AI 协助复盘", systemImage: "wand.and.stars")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(.blue)
+                    HStack(spacing: 12) {
+                        Button(action: generateAISummaryToDraft) {
+                            Label("AI 协助复盘", systemImage: "wand.and.stars")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(.blue)
+                        }
+                        .buttonStyle(.plain)
+
+                        if !aiDraftContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            Button(action: saveAIDraft) {
+                                Label("归档至历史", systemImage: "tray.and.arrow.down")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundStyle(SeedoStyle.accent)
+                            }
+                            .buttonStyle(.plain)
+                            .help("将当前复盘内容保存到历史记录")
+                        }
                     }
-                    .buttonStyle(.plain)
                 }
+            }
+
+            if let aiError {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                    Text(aiError)
+                    Spacer()
+                    Button("关闭") { self.aiError = nil }
+                        .buttonStyle(.plain)
+                        .underline()
+                }
+                .font(.caption)
+                .foregroundStyle(.red)
+                .padding(8)
+                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
             }
             
             VStack(alignment: .leading, spacing: 8) {
@@ -978,7 +1031,7 @@ struct StatsView: View {
     
     private func generateAISummaryToDraft() {
         isLoadingAI = true
-        let (startMs, endMs) = periodRange()
+        aiError = nil
         
         let context = SummaryContext(
             dateRange: periodKey(),
@@ -1001,7 +1054,7 @@ struct StatsView: View {
                         self.aiDraftContent = sum.content
                     }
                 case .failure(let error):
-                    print("AI generation failed: \(error)")
+                    self.aiError = error.localizedDescription
                 }
             }
         }
@@ -1105,11 +1158,23 @@ struct StatsView: View {
         return grouped.keys.sorted(by: historySortOrder == .newestFirst ? (>) : (<))
     }
     
-    // Wrapper for session display including multiple intervals
+    // Wrapper for session display including multiple intervals without mutating underlying rows
     struct MergedSession: Identifiable {
         let id = UUID()
-        var session: WorkSession
-        var intervals: [String] = []
+        var sessions: [WorkSession]
+        var intervals: [String]
+
+        var representative: WorkSession {
+            sessions.max(by: { $0.startTs < $1.startTs }) ?? sessions[0]
+        }
+
+        var totalDurationSecs: Double {
+            sessions.reduce(0) { $0 + $1.durationSecs }
+        }
+
+        var sortTimestamp: Int64 {
+            sessions.map(\.startTs).max() ?? 0
+        }
     }
     
     enum MergedLogItem: Identifiable {
@@ -1118,7 +1183,7 @@ struct StatsView: View {
         
         var id: String {
             switch self {
-            case .session(let s): return "ms-\(s.session.id ?? 0)-\(s.id)"
+            case .session(let s): return "ms-\(s.representative.id ?? 0)-\(s.id)"
             case .summary(let sum): return "sum-\(sum.date)"
             }
         }
@@ -1126,7 +1191,7 @@ struct StatsView: View {
     
     private func mergeHistoryItems(_ items: [LogItem]) -> [MergedLogItem] {
         var result: [MergedLogItem] = []
-        var sessionGroups: [String: MergedSession] = [:]
+        var groupedSessions: [String: [WorkSession]] = [:]
         
         for item in items {
             switch item {
@@ -1134,23 +1199,21 @@ struct StatsView: View {
                 result.append(.summary(sum))
             case .session(let s):
                 let key = "\(s.categoryId ?? "none")-\(s.summary)"
-                let interval = formatTimestampRange(start: s.startTs, end: s.endTs)
-                
-                if var existing = sessionGroups[key] {
-                    let addedMs = s.endTs - s.startTs
-                    existing.session.endTs += addedMs
-                    existing.session.startTs = max(existing.session.startTs, s.startTs)
-                    if !existing.intervals.contains(interval) {
-                        existing.intervals.append(interval)
-                    }
-                    sessionGroups[key] = existing
-                } else {
-                    sessionGroups[key] = MergedSession(session: s, intervals: [interval])
-                }
+                groupedSessions[key, default: []].append(s)
             }
         }
-        
-        let mergedSessions = sessionGroups.values.sorted { $0.session.startTs > $1.session.startTs }.map { MergedLogItem.session($0) }
+
+        let mergedSessions: [MergedLogItem] = groupedSessions.values.map { group in
+            let ordered = group.sorted { $0.startTs < $1.startTs }
+            var intervals: [String] = []
+            for s in ordered {
+                let interval = formatTimestampRange(start: s.startTs, end: s.endTs)
+                if !intervals.contains(interval) {
+                    intervals.append(interval)
+                }
+            }
+            return .session(MergedSession(sessions: ordered, intervals: intervals))
+        }
         result.append(contentsOf: mergedSessions)
         
         return result.sorted {
@@ -1162,10 +1225,9 @@ struct StatsView: View {
 
     private func timestamp(for item: MergedLogItem) -> Int64 {
         switch item {
-        case .session(let ms): return ms.session.startTs
+        case .session(let ms): return ms.sortTimestamp
         case .summary(let sum):
-            let f = DateFormatter(); f.dateFormat = "yyyy-MM-dd"
-            if let date = f.date(from: sum.date) {
+            if let date = Self.dateFormatter.date(from: sum.date) {
                 return Int64(date.timeIntervalSince1970 * 1000) + 86_399_999
             }
             return sum.createdAt
@@ -1286,7 +1348,7 @@ struct StatsView: View {
     }
 
     private func sessionRow(_ merged: MergedSession) -> some View {
-        let session = merged.session
+        let session = merged.representative
         return HStack(alignment: .top, spacing: 12) {
             VStack {
                 Circle()
@@ -1316,9 +1378,19 @@ struct StatsView: View {
                             .foregroundStyle(cat.color)
                             .cornerRadius(3)
                     }
+
+                    if merged.sessions.count > 1 {
+                        Text("×\(merged.sessions.count)")
+                            .font(.system(size: 9, weight: .semibold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.secondary.opacity(0.14))
+                            .foregroundStyle(.secondary)
+                            .cornerRadius(3)
+                    }
                     
                     Spacer()
-                    Text(formatDuration(session.durationSecs))
+                    Text(formatDuration(merged.totalDurationSecs))
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
@@ -1366,10 +1438,22 @@ struct StatsView: View {
                 editingSession = session
             }
             .contextMenu {
-                Button {
-                    editingSession = session
-                } label: {
-                    Label("编辑", systemImage: "pencil")
+                if merged.sessions.count > 1 {
+                    Menu {
+                        ForEach(merged.sessions) { seg in
+                            Button("\(formatTimestampRange(start: seg.startTs, end: seg.endTs)) (\(formatDuration(seg.durationSecs)))") {
+                                editingSession = seg
+                            }
+                        }
+                    } label: {
+                        Label("编辑单段记录", systemImage: "pencil")
+                    }
+                } else {
+                    Button {
+                        editingSession = session
+                    } label: {
+                        Label("编辑", systemImage: "pencil")
+                    }
                 }
                 
                 Button {
@@ -1387,10 +1471,30 @@ struct StatsView: View {
                     }
                 }
                 
-                Button(role: .destructive) {
-                    sessionToDelete = session
-                } label: {
-                    Label("删除", systemImage: "trash")
+                if merged.sessions.count > 1 {
+                    Menu {
+                        ForEach(merged.sessions) { seg in
+                            Button(role: .destructive) {
+                                sessionToDelete = seg
+                            } label: {
+                                Text("删除 \(formatTimestampRange(start: seg.startTs, end: seg.endTs))")
+                            }
+                        }
+                        Divider()
+                        Button(role: .destructive) {
+                            sessionsToDeleteGroup = merged.sessions
+                        } label: {
+                            Text("删除全部 \(merged.sessions.count) 段")
+                        }
+                    } label: {
+                        Label("删除", systemImage: "trash")
+                    }
+                } else {
+                    Button(role: .destructive) {
+                        sessionToDelete = session
+                    } label: {
+                        Label("删除", systemImage: "trash")
+                    }
                 }
             }
         }
@@ -1408,6 +1512,20 @@ struct StatsView: View {
                 }
             } catch {
                 print("[StatsView] Delete failed: \(error)")
+            }
+        }
+    }
+
+    private func deleteSessions(_ sessions: [WorkSession]) {
+        let ids = sessions.compactMap(\.id)
+        guard !ids.isEmpty else { return }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let store = WorkSessionStore()
+            for id in ids {
+                try? store.delete(id: id)
+            }
+            DispatchQueue.main.async {
+                loadData()
             }
         }
     }
@@ -1489,18 +1607,9 @@ struct StatsView: View {
     }
 
     private func loadData() {
-        loadHeatmap()
         loadPeriodData()
         loadSummary()
         loadAIDraft() // Persistence fix
-    }
-
-    private func loadHeatmap() {
-        let year = Calendar.current.component(.year, from: Date())
-        DispatchQueue.global(qos: .userInitiated).async {
-            let days = (try? EventStore().heatmapData(year: year)) ?? []
-            DispatchQueue.main.async { self.heatmapDays = days }
-        }
     }
 
     private func loadPeriodData() {
@@ -1510,10 +1619,11 @@ struct StatsView: View {
         let startDate = Self.dateFormatter.string(from: Date(timeIntervalSince1970: Double(startMs) / 1000))
         let inclusiveEndMs = max(startMs, endMs - 1)
         let endDate = Self.dateFormatter.string(from: Date(timeIntervalSince1970: Double(inclusiveEndMs) / 1000))
+        let topAppsLimit = BreakConfig.load().topAppsLimit
 
         DispatchQueue.global(qos: .userInitiated).async {
             // Raw apps
-            let apps = (try? EventStore().topApps(startMs: startMs, endMs: endMs, limit: 15)) ?? []
+            let apps = (try? EventStore().topApps(startMs: startMs, endMs: endMs, limit: topAppsLimit)) ?? []
             // Sessions
             let sessions = (try? WorkSessionStore().sessions(from: startMs, to: endMs)) ?? []
             // Summaries for the range
@@ -1606,16 +1716,18 @@ struct StatsView: View {
 
     private func planKey(for scope: PlanScope, on date: Date = Date()) -> String {
         let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
         switch scope {
         case .daily: f.dateFormat = "yyyy-MM-dd"
         case .monthly: f.dateFormat = "yyyy-MM"
         case .yearly: f.dateFormat = "yyyy"
         }
-        return "plan_\(scope.id):\(f.string(from: date))"
+        return "plan_\(scope.storageKeyPrefix):\(f.string(from: date))"
     }
 
     private func planScopeLabel(_ scope: PlanScope) -> String {
         let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
         switch scope {
         case .daily: f.dateFormat = "yyyy-MM-dd"
         case .monthly: f.dateFormat = "yyyy-MM"
@@ -1653,7 +1765,7 @@ struct StatsView: View {
             AppDatabase.shared.saveSetting(key: key, value: content)
             DispatchQueue.main.async {
                 if scope == .daily {
-                    AppState.shared.todayGoal = content
+                    AppState.shared.saveTodayGoal(content)
                 }
                 if !silent {
                     self.planStatus = "已保存 ✓"

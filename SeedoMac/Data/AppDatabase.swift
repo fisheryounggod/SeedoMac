@@ -182,6 +182,55 @@ final class AppDatabase {
             try db.execute(sql: "DROP INDEX IF EXISTS idx_events_app")
         }
 
+        migrator.registerMigration("v9_integrity_and_schema_cleanup") { db in
+            let catCols = try db.columns(in: "categories")
+            if !catCols.contains(where: { $0.name == "is_focus" }) {
+                try db.execute(sql: "ALTER TABLE categories ADD COLUMN is_focus INTEGER NOT NULL DEFAULT 0")
+                try db.execute(sql: "UPDATE categories SET is_focus = 1 WHERE id = 'focus' OR name LIKE '%专注%'")
+            }
+
+            let sessionCols = try db.columns(in: "work_sessions")
+            if !sessionCols.contains(where: { $0.name == "calendar_event_id" }) {
+                try db.execute(sql: "ALTER TABLE work_sessions ADD COLUMN calendar_event_id TEXT")
+            }
+
+            // Migrate legacy Chinese plan keys ("plan_日度:", "plan_月度:", "plan_年度:")
+            // written by StatsView before key unification.
+            let planMigrations = [
+                ("plan_日度:", "plan_daily:"),
+                ("plan_月度:", "plan_monthly:"),
+                ("plan_年度:", "plan_yearly:")
+            ]
+            for (legacyPrefix, targetPrefix) in planMigrations {
+                let rows = try Row.fetchAll(
+                    db,
+                    sql: "SELECT key, value FROM settings WHERE key LIKE ?",
+                    arguments: [legacyPrefix + "%"]
+                )
+                for row in rows {
+                    let oldKey: String = row["key"]
+                    let value: String = row["value"]
+                    let suffix = String(oldKey.dropFirst(legacyPrefix.count))
+                    let newKey = targetPrefix + suffix
+                    let existing = try String.fetchOne(db, sql: "SELECT value FROM settings WHERE key = ?", arguments: [newKey])
+                    if (existing ?? "").isEmpty && !value.isEmpty {
+                        try db.execute(
+                            sql: "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                            arguments: [newKey, value]
+                        )
+                    }
+                    try db.execute(sql: "DELETE FROM settings WHERE key = ?", arguments: [oldKey])
+                }
+            }
+
+            // Clear the broken 3-group default regex previously auto-saved by SettingsView.
+            let brokenDefaultRegex = #"^\s*-\s+(\d{1,2}):(\d{2})\s+(.+?)\s*$"#
+            try db.execute(
+                sql: "DELETE FROM settings WHERE key = 'obsidian_import_regex' AND value = ?",
+                arguments: [brokenDefaultRegex]
+            )
+        }
+
         try migrator.migrate(pool)
     }
 

@@ -30,12 +30,20 @@ struct TodayGoalEditor: View {
                     .focused($focused)
                 HStack {
                     Button("取消") { editing = false }.buttonStyle(SeedoButtonStyle())
+                    if !appState.todayGoal.isEmpty {
+                        Button("清空") {
+                            appState.saveTodayGoal("")
+                            draft = ""
+                            editing = false
+                        }
+                        .buttonStyle(SeedoButtonStyle())
+                    }
                     Button("保存目标") {
                         appState.saveTodayGoal(draft)
                         editing = false
                     }
                     .buttonStyle(SeedoButtonStyle(prominent: true))
-                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && appState.todayGoal.isEmpty)
                 }
             } else {
                 Text(appState.todayGoal.isEmpty ? "为今天留一个清晰的方向。" : appState.todayGoal)

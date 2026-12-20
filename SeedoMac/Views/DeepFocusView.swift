@@ -9,11 +9,12 @@ struct DeepFocusView: View {
     @ObservedObject var scheduler = BreakScheduler.shared
 
     @State private var showingLogOverlay = false
-    @State private var sessionTitle: String = ""
+    @State private var sessionTitle: String = ""      // Notes (maps to WorkSession.title)
     @State private var selectedCategoryId: String = "focus"
-    @State private var sessionSummary: String = ""
+    @State private var sessionSummary: String = ""    // Primary title (maps to WorkSession.summary)
     @State private var isSaving = false
-    @FocusState private var isNoteFocused: Bool
+    @State private var saveError: String? = nil
+    @FocusState private var isTitleFocused: Bool
     
     // UI Logic
     var body: some View {
@@ -170,26 +171,35 @@ struct DeepFocusView: View {
                     .padding(.bottom, 10)
                     
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("备注").font(.system(size: 13, weight: .bold)).foregroundStyle(.secondary)
+                        Text("活动标题").font(.system(size: 13, weight: .bold)).foregroundStyle(.secondary)
+                        TextField("例如：撰写论文、阅读文献、编码实现…", text: $sessionSummary)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 16))
+                            .foregroundStyle(.white)
+                            .padding(12)
+                            .background(Color.white.opacity(0.06))
+                            .cornerRadius(12)
+                            .focused($isTitleFocused)
+
+                        Text("备注（可选）").font(.system(size: 13, weight: .bold)).foregroundStyle(.secondary)
                         
                         ZStack(alignment: .topLeading) {
                             if sessionTitle.isEmpty {
-                                Text("例如：阅读、写作、离线设计...")
-                                    .font(.system(size: 18))
-                                    .foregroundStyle(.white.opacity(0.2))
+                                Text("补充细节或心得…")
+                                    .font(.system(size: 15))
+                                    .foregroundStyle(.white.opacity(0.25))
                                     .padding(.horizontal, 12)
-                                    .padding(.vertical, 14)
+                                    .padding(.vertical, 12)
                             }
                             
                             TextEditor(text: $sessionTitle)
-                                .font(.system(size: 18))
+                                .font(.system(size: 15))
                                 .foregroundStyle(.white)
                                 .scrollContentBackground(.hidden)
-                                .padding(10)
+                                .padding(8)
                                 .background(Color.white.opacity(0.06))
                                 .cornerRadius(12)
-                                .frame(height: 100)
-                                .focused($isNoteFocused)
+                                .frame(height: 88)
                         }
                     }
                     
@@ -198,6 +208,12 @@ struct DeepFocusView: View {
                         SeedoCategoryPicker(categories: SessionCategory.all, selection: $selectedCategoryId)
                     }
                     .padding(.bottom, 10)
+
+                    if let saveError {
+                        Text(saveError)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
                     
                     HStack(spacing: 20) {
                         Button("放弃记录并停止") {
@@ -221,7 +237,8 @@ struct DeepFocusView: View {
                         .buttonStyle(.borderedProminent)
                         .controlSize(.large)
                         .tint(SeedoStyle.accent)
-                        .disabled(sessionTitle.trimmingCharacters(in: .whitespaces).isEmpty || isSaving)
+                        .disabled((sessionSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+                                   sessionTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) || isSaving)
                     }
                 }
                 .seedoCard(padding: 28)
@@ -240,14 +257,16 @@ struct DeepFocusView: View {
         .onAppear {
             // A task started from 今日任务 is already the session content;
             // keep it available if a save needs to be retried.
-            sessionTitle = scheduler.boundTaskTitle
+            if !scheduler.boundTaskTitle.isEmpty {
+                sessionSummary = scheduler.boundTaskTitle
+            }
             playDingDing()
         }
         .onChange(of: showingLogOverlay) { newValue in
             if newValue {
                 playDingDing()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                    isNoteFocused = true
+                    isTitleFocused = true
                 }
             }
         }
@@ -278,16 +297,22 @@ struct DeepFocusView: View {
         case .failure(let error):
             print("[DeepFocus] Bound task save failed: \(error)")
             isSaving = false
+            saveError = "自动保存失败：\(error.localizedDescription)"
             withAnimation { showingLogOverlay = true }
         }
     }
     
     private func saveAndExit() {
         isSaving = true
+        saveError = nil
+        let trimmedSummary = sessionSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedNotes = sessionTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveSummary = trimmedSummary.isEmpty ? trimmedNotes : trimmedSummary
+        let effectiveNotes = trimmedSummary.isEmpty ? "" : trimmedNotes
 
         scheduler.stopAndRecordCurrentSession(
-            title: sessionTitle.trimmingCharacters(in: .whitespaces),
-            summary: sessionSummary,
+            title: effectiveNotes,
+            summary: effectiveSummary,
             categoryId: selectedCategoryId
         ) { result in
             switch result {
@@ -296,13 +321,18 @@ struct DeepFocusView: View {
             case .failure(let error):
                 print("[DeepFocus] Save failed: \(error)")
                 isSaving = false
+                saveError = "保存失败，请重试：\(error.localizedDescription)"
             }
         }
     }
     
     private func formatTime(_ secs: Int) -> String {
-        let m = secs / 60
+        let h = secs / 3600
+        let m = (secs % 3600) / 60
         let s = secs % 60
+        if h > 0 {
+            return String(format: "%d:%02d:%02d", h, m, s)
+        }
         return String(format: "%02d:%02d", m, s)
     }
 }

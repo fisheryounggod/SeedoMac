@@ -36,16 +36,25 @@ final class ManualRecordPrefillTests: XCTestCase {
 }
 
 final class TaskTimerModeTests: XCTestCase {
-    func testSwitchingModeForSameTaskPreservesElapsedTime() {
-        let scheduler = BreakScheduler.shared
-        let previousTracking = AppState.shared.isTracking
-        AppState.shared.isTracking = false
-        defer {
-            scheduler.resetWork()
-            AppState.shared.isTracking = previousTracking
-        }
+    private var suiteName: String!
+    private var testDefaults: UserDefaults!
 
-        scheduler.resetWork()
+    override func setUp() {
+        super.setUp()
+        suiteName = "tech.seedo.tests.\(UUID().uuidString)"
+        testDefaults = UserDefaults(suiteName: suiteName)!
+    }
+
+    override func tearDown() {
+        testDefaults.removePersistentDomain(forName: suiteName)
+        testDefaults = nil
+        suiteName = nil
+        super.tearDown()
+    }
+
+    func testSwitchingModeForSameTaskPreservesElapsedTime() {
+        let scheduler = BreakScheduler(defaults: testDefaults, autoStart: false)
+
         scheduler.startTask("研究推进", mode: .countdown)
         scheduler.workElapsedSecsDetailed = 325
 
@@ -57,15 +66,8 @@ final class TaskTimerModeTests: XCTestCase {
     }
 
     func testStartingDifferentTaskCreatesFreshTimer() {
-        let scheduler = BreakScheduler.shared
-        let previousTracking = AppState.shared.isTracking
-        AppState.shared.isTracking = false
-        defer {
-            scheduler.resetWork()
-            AppState.shared.isTracking = previousTracking
-        }
+        let scheduler = BreakScheduler(defaults: testDefaults, autoStart: false)
 
-        scheduler.resetWork()
         scheduler.startTask("研究推进", mode: .countdown)
         scheduler.workElapsedSecsDetailed = 325
 

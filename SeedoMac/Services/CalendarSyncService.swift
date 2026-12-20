@@ -6,7 +6,8 @@ final class CalendarSyncService {
     static let shared = CalendarSyncService()
     
     private let eventStore = EKEventStore()
-    private let calendarName = "Seedo"
+    private let calendarName = "Seedory"
+    private let legacyCalendarName = "Seedo"
     
     private init() {}
     
@@ -43,10 +44,11 @@ final class CalendarSyncService {
     }
     
     
-    /// Identifies and returns the Seedo calendar.
+    /// Identifies and returns the Seedory calendar (falling back to legacy "Seedo" if present).
     private func findOrCreateCalendar() throws -> EKCalendar {
         let calendars = eventStore.calendars(for: .event)
-        if let existing = calendars.first(where: { $0.title == calendarName }) {
+        if let existing = calendars.first(where: { $0.title == calendarName })
+            ?? calendars.first(where: { $0.title == legacyCalendarName }) {
             return existing
         }
         
@@ -87,25 +89,32 @@ final class CalendarSyncService {
                 let start = Date(timeIntervalSince1970: Double(session.startTs) / 1000)
                 let end = Date(timeIntervalSince1970: Double(session.endTs) / 1000)
                 
-                // Search +/- 2 seconds to account for precision loss
-                let predicate = self.eventStore.predicateForEvents(withStart: start.addingTimeInterval(-2), 
-                                                                    end: start.addingTimeInterval(2), 
-                                                                    calendars: [calendar])
-                let existingEvents = self.eventStore.events(matching: predicate)
-                
-                // 2. Compute displayTitle first so dedup uses the same value stored in the event
                 let cat = SessionCategory.find(session.categoryId)
                 var displayTitle = session.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? cat.name : session.summary
                 displayTitle = displayTitle.replacingOccurrences(of: "Focus Session: ", with: "")
 
                 let event: EKEvent
-                if let existing = existingEvents.first(where: { $0.title == displayTitle }) {
-                    event = existing
-                    print("[Calendar] Updating existing event for session: \(session.startTs)")
+                if let savedId = session.calendarEventId,
+                   !savedId.isEmpty,
+                   let byIdentifier = self.eventStore.event(withIdentifier: savedId) {
+                    event = byIdentifier
+                    print("[Calendar] Updating linked event \(savedId) for session: \(session.startTs)")
                 } else {
-                    event = EKEvent(eventStore: self.eventStore)
-                    event.calendar = calendar
-                    print("[Calendar] Creating new event for session: \(session.startTs)")
+                    // Fallback for legacy sessions created before calendar_event_id was tracked
+                    let predicate = self.eventStore.predicateForEvents(
+                        withStart: start.addingTimeInterval(-2),
+                        end: start.addingTimeInterval(2),
+                        calendars: [calendar]
+                    )
+                    let existingEvents = self.eventStore.events(matching: predicate)
+                    if let existing = existingEvents.first(where: { $0.title == displayTitle }) {
+                        event = existing
+                        print("[Calendar] Updating matched legacy event for session: \(session.startTs)")
+                    } else {
+                        event = EKEvent(eventStore: self.eventStore)
+                        event.calendar = calendar
+                        print("[Calendar] Creating new event for session: \(session.startTs)")
+                    }
                 }
                 
                 event.title = displayTitle
@@ -133,6 +142,16 @@ final class CalendarSyncService {
                 event.notes = notes
                 
                 try self.eventStore.save(event, span: .thisEvent, commit: true)
+                if let sessionId = session.id,
+                   let eventId = event.eventIdentifier,
+                   eventId != session.calendarEventId {
+                    try? AppDatabase.shared.write { db in
+                        try db.execute(
+                            sql: "UPDATE work_sessions SET calendar_event_id = ? WHERE id = ?",
+                            arguments: [eventId, sessionId]
+                        )
+                    }
+                }
             } catch {
                 print("[Calendar] Sync failed: \(error.localizedDescription)")
             }
@@ -144,14 +163,26 @@ final class CalendarSyncService {
         requestAccess { [weak self] granted in
             guard let self = self, granted else { return }
             do {
+                if let savedId = session.calendarEventId,
+                   !savedId.isEmpty,
+                   let linkedEvent = self.eventStore.event(withIdentifier: savedId) {
+                    try self.eventStore.remove(linkedEvent, span: .thisEvent, commit: true)
+                    return
+                }
+
                 let calendar = try self.findOrCreateCalendar()
                 let start = Date(timeIntervalSince1970: Double(session.startTs) / 1000)
-                let predicate = self.eventStore.predicateForEvents(withStart: start.addingTimeInterval(-2), 
-                                                                    end: start.addingTimeInterval(2), 
-                                                                    calendars: [calendar])
+                let cat = SessionCategory.find(session.categoryId)
+                var displayTitle = session.summary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? cat.name : session.summary
+                displayTitle = displayTitle.replacingOccurrences(of: "Focus Session: ", with: "")
+
+                let predicate = self.eventStore.predicateForEvents(
+                    withStart: start.addingTimeInterval(-2),
+                    end: start.addingTimeInterval(2),
+                    calendars: [calendar]
+                )
                 let existingEvents = self.eventStore.events(matching: predicate)
-                
-                for event in existingEvents {
+                for event in existingEvents where event.title == displayTitle {
                     try self.eventStore.remove(event, span: .thisEvent, commit: true)
                 }
             } catch {

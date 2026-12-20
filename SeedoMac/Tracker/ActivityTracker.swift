@@ -14,12 +14,13 @@ final class ActivityTracker {
     }
     private var isAFK = false
 
-    // Cached settings — only written from main thread, read from tracker queue
+    // Cached settings — written and read exclusively on `queue`
     private var _isTracking: Bool = true
     private var _afkThreshold: Double = 900
     private var _isRedactTitles: Bool = false
 
-    // Title caching — only refresh every 2s to reduce Accessibility API overhead
+    // Title caching — only refresh every 2s per-PID to reduce Accessibility API overhead
+    private var _lastPid: pid_t = 0
     private var _cachedTitle: String = ""
     private var _cachedURL: String = ""
     private var _lastTitleFetchTime: Int64 = 0
@@ -47,15 +48,27 @@ final class ActivityTracker {
 
     /// Call from main thread when settings change.
     func syncSettings(from appState: AppState) {
-        _isTracking     = appState.isTracking
-        _afkThreshold   = appState.afkThresholdSecs
-        _isRedactTitles = appState.isRedactTitles
-        
-        _isUsageReminderEnabled = appState.isUsageReminderEnabled
-        _usageReminderThresholdSecs = Double(appState.usageReminderThresholdMins * 60)
+        let isTracking = appState.isTracking
+        let afkThreshold = appState.afkThresholdSecs
+        let isRedactTitles = appState.isRedactTitles
+        let isUsageReminderEnabled = appState.isUsageReminderEnabled
+        let usageReminderThresholdSecs = Double(appState.usageReminderThresholdMins * 60)
+
+        queue.async { [weak self] in
+            guard let self else { return }
+            let wasTracking = self._isTracking
+            self._isTracking = isTracking
+            self._afkThreshold = afkThreshold
+            self._isRedactTitles = isRedactTitles
+            self._isUsageReminderEnabled = isUsageReminderEnabled
+            self._usageReminderThresholdSecs = usageReminderThresholdSecs
+            if wasTracking && !isTracking {
+                self.buffer.flushAll()
+            }
+        }
     }
 
-    private func checkAFK() {
+    private func checkAFK(nowMs: Int64) {
         let idleSecs = CGEventSource.secondsSinceLastEventType(
             .combinedSessionState,
             eventType: CGEventType(rawValue: UInt32.max)!
@@ -67,24 +80,37 @@ final class ActivityTracker {
             print("[ActivityTracker] Warning: unusually high idle time detected: \(idleSecs)s")
         }
 
+        let idleStartTs = nowMs - Int64(idleSecs * 1000)
+
         if newAFK && !isAFK && _isTracking {
             print("[ActivityTracker] AFK threshold reached: \(idleSecs)s >= \(_afkThreshold)s")
-            // First time hitting threshold while tracking
-            let endTs = Int64(Date().timeIntervalSince1970 * 1000) - Int64(idleSecs * 1000)
+            // Flush current buffered events before pausing for AFK
+            buffer.flushAll()
             NotificationCenter.default.post(
                 name: .afkThresholdReached,
                 object: nil,
-                userInfo: ["endTs": endTs]
+                userInfo: [
+                    "endTs": idleStartTs,
+                    "idleStartTs": idleStartTs,
+                    "idleSecs": idleSecs
+                ]
             )
         }
         
         if newAFK != isAFK {
             isAFK = newAFK
             print("[ActivityTracker] isAFK changed to: \(isAFK) (idle: \(Int(idleSecs))s)")
+            var userInfo: [String: Any] = ["isAFK": isAFK]
+            if newAFK {
+                userInfo["idleStartTs"] = idleStartTs
+                userInfo["idleSecs"] = idleSecs
+            } else {
+                userInfo["returnTs"] = nowMs
+            }
             NotificationCenter.default.post(
                 name: .afkStateDidChange,
                 object: nil,
-                userInfo: ["isAFK": isAFK]
+                userInfo: userInfo
             )
         }
     }
@@ -134,9 +160,23 @@ final class ActivityTracker {
         stop()
     }
 
-    /// Clears the current session buffer — used for 'Record and Reset'
-    func reset() {
-        buffer.flushAll()
+    /// Flushes buffered events synchronously from a background thread (never call on main thread).
+    func flushSync() {
+        queue.sync {
+            buffer.flushAll()
+        }
+    }
+
+    /// Clears the current session buffer asynchronously — used for 'Record and Reset'
+    func reset(completion: (() -> Void)? = nil) {
+        queue.async { [weak self] in
+            self?.buffer.flushAll()
+            if let completion {
+                DispatchQueue.main.async {
+                    completion()
+                }
+            }
+        }
     }
 
     // MARK: - Private
@@ -158,7 +198,7 @@ final class ActivityTracker {
         }
 
         // Always check AFK to track continuous active time
-        checkAFK()
+        checkAFK(nowMs: nowMs)
 
         if isAFK {
             continuousActiveSecs = 0
@@ -183,14 +223,21 @@ final class ActivityTracker {
         let bundleId = app.bundleIdentifier ?? ""
         let pid      = app.processIdentifier
 
+        if pid != _lastPid {
+            _lastPid = pid
+            _cachedTitle = ""
+            _cachedURL = ""
+            _lastTitleFetchTime = 0
+            _lastURLFailTime = 0
+        }
+
         // Window title via Accessibility API — only fetch every 2s to reduce CPU overhead
         let title: String
         if _isRedactTitles {
             title = ""
             _cachedTitle = ""
         } else if nowMs - _lastTitleFetchTime >= _titleFetchIntervalMs {
-            let rawTitle = WindowInfoProvider.getTitle(pid: pid) ?? ""
-            _cachedTitle = rawTitle.isEmpty ? _cachedTitle : rawTitle
+            _cachedTitle = WindowInfoProvider.getTitle(pid: pid) ?? ""
             _lastTitleFetchTime = nowMs
             title = _cachedTitle
         } else {

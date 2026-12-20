@@ -1,39 +1,20 @@
 // Seedo/AI/AIService.swift
 import Foundation
 
-private let systemPrompt = """
-你是效能复盘专家。根据用户数据生成深度工作复盘报告。严格用 Markdown 输出，不解释，不废话：
-  ## 工具磨刀时间
-  量化非核心行为耗时
-
-  ## 核心产出时间
-  量化核心目标产出
-
-  ## 效能比率
-  核心时间占比 + 一句评价
-
-  ## 效能痛点
-  列出主要低效原因
-
-  ## 目标进度
-  ✅/❌ 对比计划完成度
-
-  ## 明日前三专注块
-  09:00-10:30 | 90m | 任务名（最小阻力原则）
-  ---
-SCORE: X
-KEYWORDS: 关键字1, 关键字2, 关键字3
-"""
-
 final class AIService {
     static let shared = AIService()
     private init() {}
 
     private var baseURL: String {
-        AppDatabase.shared.setting(for: "ai_base_url") ?? "https://api.openai.com/v1"
+        let raw = AppDatabase.shared.setting(for: "ai_base_url") ?? "https://api.openai.com/v1"
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
     }
+
     private var model: String {
-        AppDatabase.shared.setting(for: "ai_model") ?? "gpt-4o-mini"
+        let raw = AppDatabase.shared.setting(for: "ai_model") ?? "gpt-4o-mini"
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "gpt-4o-mini" : trimmed
     }
 
     /// Generates a summary for the given period (does NOT persist).
@@ -42,11 +23,6 @@ final class AIService {
         periodLabel: String,
         completion: @escaping (Result<DailySummary, Error>) -> Void
     ) {
-        guard let apiKey = KeychainHelper.loadAPIKey(), !apiKey.isEmpty else {
-            completion(.failure(AIError.noAPIKey))
-            return
-        }
-
         let systemPrompt = """
 你是效能复盘专家。根据用户数据生成深度工作复盘报告。严格用 Markdown 输出，不解释，不废话：
   ## 工具磨刀时间
@@ -67,46 +43,19 @@ final class AIService {
   ## 明日前三专注块
   09:00-10:30 | 90m | 任务名（最小阻力原则）
   ---
-SCORE: X
+SCORE: X（1-5 整数评分，1 最低，5 最高）
 KEYWORDS: 关键字1, 关键字2, 关键字3
 """
         let userContent = buildPrompt(context: context, periodLabel: periodLabel)
-        let body: [String: Any] = [
-            "model": model,
-            "stream": false,
-            "messages": [
-                ["role": "system", "content": systemPrompt],
-                ["role": "user",   "content": userContent],
-            ]
-        ]
-        
-        guard let url = URL(string: "\(baseURL)/chat/completions"),
-              let bodyData = try? JSONSerialization.data(withJSONObject: body) else {
-            completion(.failure(AIError.invalidConfig))
-            return
+        performChatRequest(systemPrompt: systemPrompt, userContent: userContent, timeout: 60) { result in
+            switch result {
+            case .success(let content):
+                let summary = self.parseSummary(date: context.dateRange, content: content)
+                completion(.success(summary))
+            case .failure(let error):
+                completion(.failure(error))
+            }
         }
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = bodyData
-        request.timeoutInterval = 60
-
-        URLSession.shared.dataTask(with: request) { data, _, error in
-            if let error {
-                completion(.failure(error)); return
-            }
-            guard let data,
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let choices = json["choices"] as? [[String: Any]],
-                  let message = choices.first?["message"] as? [String: Any],
-                  let content = message["content"] as? String else {
-                completion(.failure(AIError.badResponse)); return
-            }
-            let summary = self.parseSummary(date: context.dateRange, content: content)
-            completion(.success(summary))
-        }.resume()
     }
 
     /// Generates Top 3 prioritized tasks based on context.
@@ -114,11 +63,6 @@ KEYWORDS: 关键字1, 关键字2, 关键字3
         context: SummaryContext,
         completion: @escaping (Result<[String], Error>) -> Void
     ) {
-        guard let apiKey = KeychainHelper.loadAPIKey(), !apiKey.isEmpty else {
-            completion(.failure(AIError.noAPIKey))
-            return
-        }
-
         let systemPrompt = """
         你是效能教练。你的任务是分析用户的长期愿景、月度计划、今日目标以及当下的实际执行情况，为用户生成当下最值得投入的 Top 3 任务。原则：最小阻力、核心产出、直击执行痛点。
         规则：
@@ -129,45 +73,16 @@ KEYWORDS: 关键字1, 关键字2, 关键字3
         TASK: 任务描述2
         TASK: 任务描述3
         """
-        
+
         let userContent = buildPrompt(context: context, periodLabel: "当前执行力分析")
-        let body: [String: Any] = [
-            "model": model,
-            "stream": false,
-            "messages": [
-                ["role": "system", "content": systemPrompt],
-                ["role": "user",   "content": userContent],
-            ]
-        ]
-        
-        guard let url = URL(string: "\(baseURL)/chat/completions"),
-              let bodyData = try? JSONSerialization.data(withJSONObject: body) else {
-            completion(.failure(AIError.invalidConfig))
-            return
+        performChatRequest(systemPrompt: systemPrompt, userContent: userContent, timeout: 30) { result in
+            switch result {
+            case .success(let content):
+                completion(.success(self.parseCoachTasks(content: content)))
+            case .failure(let error):
+                completion(.failure(error))
+            }
         }
-
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = bodyData
-        request.timeoutInterval = 30
-
-        URLSession.shared.dataTask(with: request) { data, _, error in
-            if let error {
-                completion(.failure(error)); return
-            }
-            guard let data,
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let choices = json["choices"] as? [[String: Any]],
-                  let message = choices.first?["message"] as? [String: Any],
-                  let content = message["content"] as? String else {
-                completion(.failure(AIError.badResponse)); return
-            }
-            
-            let tasks = self.parseCoachTasks(content: content)
-            completion(.success(tasks))
-        }.resume()
     }
 
     private func parseCoachTasks(content: String) -> [String] {
@@ -195,11 +110,6 @@ KEYWORDS: 关键字1, 关键字2, 关键字3
             let apps = (try? store.topApps(startMs: startTs, endMs: endTs, limit: 15)) ?? []
             let urls = (try? store.topURLs(startMs: startTs, endMs: endTs, limit: 10)) ?? []
 
-            guard let apiKey = KeychainHelper.loadAPIKey(), !apiKey.isEmpty else {
-                DispatchQueue.main.async { completion(.failure(AIError.noAPIKey)) }
-                return
-            }
-
             let systemPrompt = """
             你是效能复盘助手。请根据用户在一段时间内使用的主要应用及其时长（以及浏览器访问的网址），用一句话生成一个简短精炼的活动总结（约10-30字），描述用户主要在做什么。
             直接输出这段总结内容，不要任何前缀或解释。
@@ -221,45 +131,117 @@ KEYWORDS: 关键字1, 关键字2, 关键字3
                     userContent += "- \(item.url): \(am)分钟\n"
                 }
             }
-            
-            let body: [String: Any] = [
-                "model": self.model,
+
+            self.performChatRequest(systemPrompt: systemPrompt, userContent: userContent, timeout: 30) { result in
+                DispatchQueue.main.async {
+                    completion(result.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+                }
+            }
+        }
+    }
+
+    private func performChatRequest(
+        systemPrompt: String,
+        userContent: String,
+        timeout: TimeInterval,
+        completion: @escaping (Result<String, Error>) -> Void
+    ) {
+        guard let apiKey = KeychainHelper.loadAPIKey(), !apiKey.isEmpty else {
+            completion(.failure(AIError.noAPIKey))
+            return
+        }
+
+        let currentBaseURL = baseURL
+        let currentModel = model
+        let isAnthropic = currentBaseURL.lowercased().contains("anthropic.com")
+
+        let endpointString = isAnthropic ? "\(currentBaseURL)/messages" : "\(currentBaseURL)/chat/completions"
+        guard let url = URL(string: endpointString),
+              url.scheme == "https" || url.scheme == "http" else {
+            completion(.failure(AIError.invalidConfig))
+            return
+        }
+
+        let body: [String: Any]
+        if isAnthropic {
+            body = [
+                "model": currentModel,
+                "max_tokens": 2048,
+                "system": systemPrompt,
+                "messages": [
+                    ["role": "user", "content": userContent]
+                ]
+            ]
+        } else {
+            body = [
+                "model": currentModel,
                 "stream": false,
                 "messages": [
                     ["role": "system", "content": systemPrompt],
-                    ["role": "user",   "content": userContent],
+                    ["role": "user", "content": userContent]
                 ]
             ]
-            
-            guard let url = URL(string: "\(self.baseURL)/chat/completions"),
-                  let bodyData = try? JSONSerialization.data(withJSONObject: body) else {
-                DispatchQueue.main.async { completion(.failure(AIError.invalidConfig)) }
+        }
+
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: body) else {
+            completion(.failure(AIError.invalidConfig))
+            return
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        if isAnthropic {
+            request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+            request.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+        } else {
+            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        }
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = bodyData
+        request.timeoutInterval = timeout
+
+        URLSession.shared.dataTask(with: request) { data, response, error in
+            if let error {
+                completion(.failure(error))
                 return
             }
 
-            var request = URLRequest(url: url)
-            request.httpMethod = "POST"
-            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = bodyData
-            request.timeoutInterval = 30
+            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard let data else {
+                completion(.failure(AIError.badResponse))
+                return
+            }
 
-            URLSession.shared.dataTask(with: request) { data, _, error in
-                DispatchQueue.main.async {
-                    if let error = error {
-                        completion(.failure(error)); return
+            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            if statusCode < 200 || statusCode >= 300 {
+                let apiMessage = (json?["error"] as? [String: Any])?["message"] as? String
+                    ?? String(data: data, encoding: .utf8)
+                completion(.failure(AIError.httpError(statusCode: statusCode, message: apiMessage)))
+                return
+            }
+
+            if isAnthropic {
+                if let blocks = json?["content"] as? [[String: Any]] {
+                    let text = blocks
+                        .filter { ($0["type"] as? String) == "text" }
+                        .compactMap { $0["text"] as? String }
+                        .joined(separator: "\n")
+                    if !text.isEmpty {
+                        completion(.success(text))
+                        return
                     }
-                    guard let data = data,
-                          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                          let choices = json["choices"] as? [[String: Any]],
-                          let message = choices.first?["message"] as? [String: Any],
-                          let content = message["content"] as? String else {
-                        completion(.failure(AIError.badResponse)); return
-                    }
-                    completion(.success(content.trimmingCharacters(in: .whitespacesAndNewlines)))
                 }
-            }.resume()
-        }
+                completion(.failure(AIError.badResponse))
+            } else {
+                guard let choices = json?["choices"] as? [[String: Any]],
+                      let message = choices.first?["message"] as? [String: Any],
+                      let content = message["content"] as? String else {
+                    completion(.failure(AIError.badResponse))
+                    return
+                }
+                completion(.success(content))
+            }
+        }.resume()
     }
 
     /// Persists a summary (overwriting any existing row with the same date/periodKey)
@@ -356,11 +338,17 @@ extension Notification.Name {
 
 enum AIError: LocalizedError {
     case noAPIKey, invalidConfig, badResponse
+    case httpError(statusCode: Int, message: String?)
     var errorDescription: String? {
         switch self {
-        case .noAPIKey:      return "API Key not configured. Go to Settings to add one."
-        case .invalidConfig: return "Invalid AI configuration."
-        case .badResponse:   return "AI returned an unexpected response."
+        case .noAPIKey:      return "未配置 API Key，请先到设置中添加。"
+        case .invalidConfig: return "AI 接口地址或配置无效。"
+        case .badResponse:   return "AI 返回格式异常，请检查模型名称与接口地址。"
+        case .httpError(let statusCode, let message):
+            if let message, !message.isEmpty {
+                return "AI 请求失败 (HTTP \(statusCode)): \(message)"
+            }
+            return "AI 请求失败 (HTTP \(statusCode))"
         }
     }
 }

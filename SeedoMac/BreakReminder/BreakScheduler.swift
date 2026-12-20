@@ -20,7 +20,7 @@ final class BreakScheduler: ObservableObject {
 
     @Published var timerMode: TimerMode = .countdown {
         didSet {
-            UserDefaults.standard.set(timerMode.rawValue, forKey: kTimerModeKey)
+            defaults.set(timerMode.rawValue, forKey: kTimerModeKey)
         }
     }
     @Published private(set) var focusSurface: FocusSurface = .normal
@@ -29,6 +29,7 @@ final class BreakScheduler: ObservableObject {
         Double(config.workIntervalMins * 60)
     }
     
+    private let defaults: UserDefaults
     private var config = BreakConfig.load()
     private var timer: Timer?
     private var isAFK = false
@@ -37,13 +38,16 @@ final class BreakScheduler: ObservableObject {
     private var postponedOnce = false
     @Published var isFocusActive: Bool = true // Enabled by default as "Normal Mode"
 
+    /// Called on a background thread right before snapshotting `topApps` for a session.
+    var onBeforeSessionSnapshot: (() -> Void)?
+
     /// Task selected from 今日任务 for the current focus session.
     /// This is separate from AppState.currentTitle, which the activity
     /// tracker continuously replaces with the foreground window title.
     @Published private(set) var boundTaskTitle: String = ""
     
     /// Tracks how many focus sessions have been completed since the last long break.
-    @Published var sessionsSinceLongBreak: Int = UserDefaults.standard.integer(forKey: "break_session_count")
+    @Published var sessionsSinceLongBreak: Int
     
     // Accumulation state for "Skip Break" logic
     private var accumulatedWorkSecs: Double = 0
@@ -52,10 +56,14 @@ final class BreakScheduler: ObservableObject {
     private var lastSkippedCategoryId: String? = nil
     private var sessionStartTs: Int64?
     
-    private init() {
+    init(defaults: UserDefaults = .standard, autoStart: Bool = true) {
+        self.defaults = defaults
+        self.sessionsSinceLongBreak = defaults.integer(forKey: "break_session_count")
         loadPersistence()
-        setupObservers()
-        startTimer()
+        if autoStart {
+            setupObservers()
+            startTimer()
+        }
     }
     
     func refreshConfig() {
@@ -118,15 +126,25 @@ final class BreakScheduler: ObservableObject {
             guard let self = self else { return }
             if let isAFK = note.userInfo?["isAFK"] as? Bool {
                 if isAFK {
-                    self.afkStartTs = Date()
+                    if let idleStartMs = note.userInfo?["idleStartTs"] as? Int64 {
+                        self.afkStartTs = Date(timeIntervalSince1970: Double(idleStartMs) / 1000)
+                    } else {
+                        self.afkStartTs = Date()
+                    }
                     print("[BreakScheduler] User went AFK at \(self.afkStartTs!)")
                 } else if let start = self.afkStartTs {
-                    let duration = Date().timeIntervalSince(start)
+                    let end: Date
+                    if let returnMs = note.userInfo?["returnTs"] as? Int64 {
+                        end = Date(timeIntervalSince1970: Double(returnMs) / 1000)
+                    } else {
+                        end = Date()
+                    }
+                    let duration = end.timeIntervalSince(start)
                     print("[BreakScheduler] User returned after \(Int(duration))s")
                     
                     // If away for more than the threshold, it's a "significant absence"
                     if duration >= self.appStateThreshold() {
-                        self.handleReturnFromSignificantAbsence(start: start, end: Date())
+                        self.handleReturnFromSignificantAbsence(start: start, end: end)
                     }
                     self.afkStartTs = nil
                 }
@@ -204,10 +222,11 @@ final class BreakScheduler: ObservableObject {
     }
     
     private func triggerBreak() {
+        guard !isBreakInProgress else { return }
         print("[BreakScheduler] Threshold reached! Triggering break.")
         isBreakInProgress = true
         
-        // Prepare session draft
+        // Snapshot timer state on main thread
         let totalElapsed = workElapsedSecsDetailed + accumulatedWorkSecs
         let startTs = sessionStartTs ?? Int64((Date().timeIntervalSince1970 - totalElapsed) * 1000)
         let endTs   = Int64(Date().timeIntervalSince1970 * 1000)
@@ -215,56 +234,71 @@ final class BreakScheduler: ObservableObject {
         let willBeLong = isLongBreak
         let durationMins = willBeLong ? config.longBreakDurationMins : config.breakDurationMins
         let taskTitle = boundTaskTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        let sessionAlreadyRecorded: Bool
+        let currentSessionIndex = sessionsSinceLongBreak + 1
+        let totalSessions = config.longBreakFrequency
+        let canPostpone = !postponedOnce
+        let previousSummary = lastSkippedSummary
+        let previousNotes = lastSkippedNotes
+        let previousCategoryId = lastSkippedCategoryId
 
-        if taskTitle.isEmpty {
-            sessionAlreadyRecorded = false
-        } else {
-            var session = WorkSession(
-                startTs: startTs,
-                endTs: endTs,
-                topAppsJson: fetchTopAppsJson(start: startTs, end: endTs),
-                summary: taskTitle,
-                outcome: "completed",
-                createdAt: endTs,
-                isManual: true,
-                title: taskTitle,
-                categoryId: "focus"
-            )
-            do {
-                try WorkSessionStore().insert(&session)
-                completeSessionCount(wasLongBreak: willBeLong)
-                resetWork()
-                isBreakInProgress = true
-                sessionAlreadyRecorded = true
-                NotificationCenter.default.post(name: .workSessionDidSave, object: nil)
-            } catch {
-                // Keep the session intact and fall back to the editable review
-                // instead of losing a record when persistence fails.
-                print("[BreakScheduler] Bound task auto-save failed: \(error)")
-                sessionAlreadyRecorded = false
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            self.onBeforeSessionSnapshot?()
+            let topAppsJson = self.fetchTopAppsJson(start: startTs, end: endTs)
+
+            var recorded = false
+            if !taskTitle.isEmpty {
+                var session = WorkSession(
+                    startTs: startTs,
+                    endTs: endTs,
+                    topAppsJson: topAppsJson,
+                    summary: taskTitle,
+                    outcome: "completed",
+                    createdAt: endTs,
+                    isManual: true,
+                    title: taskTitle,
+                    categoryId: "focus"
+                )
+                do {
+                    try WorkSessionStore().insert(&session)
+                    recorded = true
+                } catch {
+                    print("[BreakScheduler] Bound task auto-save failed: \(error)")
+                }
+            }
+
+            DispatchQueue.main.async {
+                if recorded {
+                    self.completeSessionCount(wasLongBreak: willBeLong)
+                    self.resetWork()
+                    self.isBreakInProgress = true
+                    NotificationCenter.default.post(name: .workSessionDidSave, object: nil)
+                }
+
+                var userInfo: [String: Any] = [
+                    "startTs": startTs,
+                    "endTs": endTs,
+                    "durationSecs": totalElapsed,
+                    "canPostpone": canPostpone,
+                    "isLongBreak": willBeLong,
+                    "durationMins": durationMins,
+                    "sessionIndex": currentSessionIndex,
+                    "totalSessions": totalSessions,
+                    "sessionAlreadyRecorded": recorded,
+                    "previousSummary": previousSummary,
+                    "previousNotes": recorded ? "" : (taskTitle.isEmpty ? previousNotes : taskTitle)
+                ]
+                if let previousCategoryId {
+                    userInfo["previousCategoryId"] = previousCategoryId
+                }
+
+                NotificationCenter.default.post(
+                    name: .breakShouldStart,
+                    object: nil,
+                    userInfo: userInfo
+                )
             }
         }
-        
-        // Broadcast for the OverlayWindowController to pick up
-        NotificationCenter.default.post(
-            name: .breakShouldStart,
-            object: nil,
-            userInfo: [
-                "startTs": startTs,
-                "endTs": endTs,
-                "durationSecs": totalElapsed,
-                "canPostpone": !postponedOnce,
-                "isLongBreak": willBeLong,
-                "durationMins": durationMins,
-                "sessionIndex": sessionsSinceLongBreak + 1,
-                "totalSessions": config.longBreakFrequency,
-                "sessionAlreadyRecorded": sessionAlreadyRecorded,
-                "previousSummary": lastSkippedSummary,
-                "previousNotes": sessionAlreadyRecorded ? "" : (taskTitle.isEmpty ? lastSkippedNotes : taskTitle),
-                "previousCategoryId": lastSkippedCategoryId
-            ]
-        )
     }
     
     // MARK: - Handlers from UI
@@ -274,27 +308,30 @@ final class BreakScheduler: ObservableObject {
     }
     
     func endBreak(summary: String, title: String = "", categoryId: String? = nil, outcome: String, startTs: Int64, endTs: Int64) {
-        // Persistence
-        var session = WorkSession(
-            startTs: startTs,
-            endTs: endTs,
-            topAppsJson: fetchTopAppsJson(start: startTs, end: endTs),
-            summary: summary,
-            outcome: outcome,
-            createdAt: Int64(Date().timeIntervalSince1970 * 1000),
-            title: title,
-            categoryId: categoryId
-        )
-        try? WorkSessionStore().insert(&session)
-        NotificationCenter.default.post(name: .workSessionDidSave, object: nil)
-
-        // Update session tracking
-        if outcome == "completed" { completeSessionCount(wasLongBreak: isLongBreak) }
-        
-        // Reset
+        let wasLong = isLongBreak
         resetWork()
         postponedOnce = false
         isBreakInProgress = false
+        if outcome == "completed" { completeSessionCount(wasLongBreak: wasLong) }
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            self.onBeforeSessionSnapshot?()
+            var session = WorkSession(
+                startTs: startTs,
+                endTs: endTs,
+                topAppsJson: self.fetchTopAppsJson(start: startTs, end: endTs),
+                summary: summary,
+                outcome: outcome,
+                createdAt: Int64(Date().timeIntervalSince1970 * 1000),
+                title: title,
+                categoryId: categoryId
+            )
+            try? WorkSessionStore().insert(&session)
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: .workSessionDidSave, object: nil)
+            }
+        }
     }
 
     func finishAlreadyRecordedBreak() {
@@ -304,7 +341,7 @@ final class BreakScheduler: ObservableObject {
 
     private func completeSessionCount(wasLongBreak: Bool) {
         sessionsSinceLongBreak = wasLongBreak ? 0 : sessionsSinceLongBreak + 1
-        UserDefaults.standard.set(sessionsSinceLongBreak, forKey: "break_session_count")
+        defaults.set(sessionsSinceLongBreak, forKey: "break_session_count")
     }
     
     func postponeBreak() {
@@ -345,6 +382,7 @@ final class BreakScheduler: ObservableObject {
         let endTs = Int64(Date().timeIntervalSince1970 * 1000)
 
         DispatchQueue.global(qos: .userInitiated).async {
+            self.onBeforeSessionSnapshot?()
             var session = WorkSession(
                 startTs: startTs,
                 endTs: endTs,
@@ -408,8 +446,7 @@ final class BreakScheduler: ObservableObject {
     private let kTimerModeKey = "focus_timer_mode"
     private let kBoundTaskTitleKey = "focus_timer_bound_task_title"
 
-    private func savePersistence() {
-        let defaults = UserDefaults.standard
+    func savePersistence() {
         defaults.set(workElapsedSecsDetailed, forKey: kElapsedKey)
         defaults.set(accumulatedWorkSecs, forKey: kAccumulatedKey)
         if let sessionStartTs {
@@ -427,7 +464,6 @@ final class BreakScheduler: ObservableObject {
     }
     
     private func loadPersistence() {
-        let defaults = UserDefaults.standard
         if let rawMode = defaults.string(forKey: kTimerModeKey),
            let savedMode = TimerMode(rawValue: rawMode) {
             timerMode = savedMode
@@ -450,7 +486,6 @@ final class BreakScheduler: ObservableObject {
     }
     
     private func clearPersistence() {
-        let defaults = UserDefaults.standard
         defaults.removeObject(forKey: kElapsedKey)
         defaults.removeObject(forKey: kAccumulatedKey)
         defaults.removeObject(forKey: kSessionStartKey)

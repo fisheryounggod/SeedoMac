@@ -3,6 +3,16 @@ import Foundation
 import Combine
 import AppKit
 
+enum AppSandboxHelper {
+    static var isSandboxed: Bool {
+        #if APP_STORE_SANDBOX
+        return true
+        #else
+        return ProcessInfo.processInfo.environment["APP_SANDBOX_CONTAINER_ID"] != nil
+        #endif
+    }
+}
+
 final class FocusModeService {
     static let shared = FocusModeService()
     
@@ -54,6 +64,10 @@ final class FocusModeService {
     }
     
     private func setFocusMode(enabled: Bool) {
+        guard !AppSandboxHelper.isSandboxed else {
+            print("[FocusModeService] Skipped in App Sandbox build.")
+            return
+        }
         let stateStr = enabled ? "on" : "off"
         
         // This script tries several ways to toggle DND/Focus

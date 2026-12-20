@@ -7,7 +7,7 @@ struct TodayView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if !appState.hasAccessibilityPermission {
+            if !AppSandboxHelper.isSandboxed && !appState.hasAccessibilityPermission {
                 accessibilityBanner
             }
             header
@@ -25,6 +25,8 @@ struct TodayView: View {
                 .padding(14)
             }
             .frame(maxHeight: .infinity)
+            Divider()
+            quickActionsFooter
         }
         .frame(width: 380, height: 600)
         .background(SeedoStyle.canvas)
@@ -51,7 +53,7 @@ struct TodayView: View {
 
     private var header: some View {
         HStack {
-            Label("Seedo", systemImage: "leaf")
+            Label("Seedory", systemImage: "leaf")
                 .font(.system(size: 19, weight: .semibold, design: .rounded))
                 .foregroundStyle(SeedoStyle.accent)
             Spacer()
@@ -66,6 +68,42 @@ struct TodayView: View {
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
+    }
+
+    private var quickActionsFooter: some View {
+        HStack(spacing: 8) {
+            footerButton("统计", symbol: "chart.bar.fill") {
+                openDashboard(.stats)
+            }
+            footerButton("记录", symbol: "plus.circle") {
+                NotificationCenter.default.post(name: .shouldShowAddActivity, object: nil)
+            }
+            footerButton("纯专注", symbol: "moon.stars") {
+                NSApp.sendAction(#selector(AppDelegate.togglePureFocus), to: nil, from: nil)
+            }
+            footerButton("设置", symbol: "gearshape") {
+                openDashboard(.settings)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(SeedoStyle.surface)
+    }
+
+    private func footerButton(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: symbol)
+                    .font(.system(size: 11, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 11, weight: .medium))
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 6)
+            .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8))
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(.secondary)
     }
 
     // Moved breakProgressSection logic to TimerSection

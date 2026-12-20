@@ -14,7 +14,8 @@ final class CategoryStoreTests: XCTestCase {
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL,
                     color TEXT NOT NULL,
-                    display_order INTEGER NOT NULL DEFAULT 0
+                    display_order INTEGER NOT NULL DEFAULT 0,
+                    is_focus INTEGER NOT NULL DEFAULT 0
                 );
             """)
         }

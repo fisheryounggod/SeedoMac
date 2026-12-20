@@ -32,7 +32,6 @@ final class AutoExportService {
             return
         }
         
-        let interval = TimeInterval(appState.autoExportIntervalHours * 3600)
         print("[AutoExportService] Starting timer with interval: \(appState.autoExportIntervalHours) hours")
         
         // Check if we should export now (e.g. if it's been longer than the interval since last export)
@@ -67,16 +66,20 @@ final class AutoExportService {
         do {
             let url = try URL(resolvingBookmarkData: bookmarkData, options: .withSecurityScope, relativeTo: nil, bookmarkDataIsStale: &isStale)
             
-            if isStale {
-                print("[AutoExportService] Bookmark is stale.")
-                // Should probably inform user via UI
+            if isStale, let refreshed = try? url.bookmarkData(
+                options: .withSecurityScope,
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            ) {
+                print("[AutoExportService] Refreshed stale bookmark.")
+                AppDatabase.shared.saveSetting(key: "auto_export_bookmark", value: refreshed.base64EncodedString())
+                appState.autoExportBookmark = refreshed
             }
             
             if url.startAccessingSecurityScopedResource() {
-                defer { url.stopAccessingSecurityScopedResource() }
-                
                 print("[AutoExportService] Performing auto export to: \(url.path)")
                 DataManagementService.shared.performSilentExport(to: url) { result in
+                    url.stopAccessingSecurityScopedResource()
                     switch result {
                     case .success(let savedURL):
                         print("[AutoExportService] Export successful: \(savedURL.lastPathComponent)")

@@ -1,6 +1,6 @@
-# Seedo 2.0.1 - 智能专注管理中心
+# Seedory (v2.3.13) - 智能专注管理中心
 
-Seedo 是一款专为 macOS 设计的首位一体化专注力管理工具。它集成了**静默活动追踪**、**深色模式沉浸计时**、**AI 智能复盘**以及 **Obsidian 数字化同步**，旨在帮助用户达成极致的生产力闭环。
+Seedory 是一款专为 macOS 设计的一体化专注力管理工具。它集成了**静默活动追踪**、**深色模式沉浸计时**、**AI 智能复盘**以及 **Obsidian / 日历数字化同步**，旨在帮助用户达成高效的生产力闭环。
 
 ---
 
@@ -36,7 +36,7 @@ Seedo 是一款专为 macOS 设计的首位一体化专注力管理工具。它�
 
 ## 📂 数据库 Schema 概览
 
-Seedo 使用 SQLite 存储核心数据点：
+Seedory 使用 SQLite 存储核心数据点：
 - `events`: 原子活动记录 (App, Title, Duration)
 - `work_sessions`: 专注片段记录 (Start, End, Category, Summary)
 - `categories`: 自定义分类 (工作, 日常, 干扰)
@@ -72,4 +72,4 @@ bash build_dmg.sh
 ---
 
 ## 📝 许可证
-Seedo 2.0.1 遵循内部闭源/个人分发协议。版权所有 © 2026 Seedo Team.
+Seedory 遵循内部闭源/个人分发协议。版权所有 © 2026 Seedory Team.

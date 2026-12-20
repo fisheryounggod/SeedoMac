@@ -90,7 +90,7 @@ final class EventStore {
             let rows = try Row.fetchAll(d, sql: """
                 SELECT app_or_domain,
                        SUM((MIN(end_ts, ?) - MAX(start_ts, ?)) / 1000.0) AS total_secs
-                FROM   events INDEXED BY idx_events_end_ts
+                FROM   events
                 WHERE  start_ts < ? AND end_ts > ?
                 GROUP  BY app_or_domain
                 ORDER  BY total_secs DESC
@@ -109,13 +109,14 @@ final class EventStore {
 
         let startMs = Int64(yearStart.timeIntervalSince1970 * 1000)
         let endMs   = Int64(yearEnd.timeIntervalSince1970 * 1000)
+        let jan1Weekday = (cal.component(.weekday, from: yearStart) + 5) % 7 // 0=Mon..6=Sun
 
         return try db.read { d in
             let rows = try Row.fetchAll(d, sql: """
                 SELECT
                     strftime('%Y-%m-%d', start_ts / 1000, 'unixepoch', 'localtime') AS day,
                     SUM((MIN(end_ts, ?) - MAX(start_ts, ?)) / 1000.0)              AS total_secs
-                FROM   events INDEXED BY idx_events_end_ts
+                FROM   events
                 WHERE  start_ts < ? AND end_ts > ?
                 GROUP  BY day
             """, arguments: [endMs, startMs, endMs, startMs])
@@ -125,9 +126,10 @@ final class EventStore {
                 let totalSecs: Double = row["total_secs"]
                 guard let date = Self.heatmapFormatter.date(from: dateStr) else { return nil }
                 let weekday = (cal.component(.weekday, from: date) + 5) % 7  // 0=Mon
-                let weekOfYear = cal.component(.weekOfYear, from: date) - 1
+                let dayOfYear = cal.ordinality(of: .day, in: .year, for: date) ?? 1
+                let weekIndex = max(0, (dayOfYear - 1 + jan1Weekday) / 7)
                 return HeatmapDay(date: dateStr, totalSecs: totalSecs,
-                                  weekIndex: weekOfYear, weekdayIndex: weekday)
+                                  weekIndex: weekIndex, weekdayIndex: weekday)
             }
         }
     }
@@ -137,7 +139,7 @@ final class EventStore {
             let rows = try Row.fetchAll(d, sql: """
                 SELECT app_or_domain,
                        SUM((MIN(end_ts, ?) - MAX(start_ts, ?)) / 1000.0) AS total_secs
-                FROM   events INDEXED BY idx_events_end_ts
+                FROM   events
                 WHERE  start_ts < ? AND end_ts > ?
                 GROUP  BY app_or_domain
                 ORDER  BY total_secs DESC
@@ -152,7 +154,7 @@ final class EventStore {
             let rows = try Row.fetchAll(d, sql: """
                 SELECT url,
                        SUM((MIN(end_ts, ?) - MAX(start_ts, ?)) / 1000.0) AS total_secs
-                FROM   events INDEXED BY idx_events_end_ts
+                FROM   events
                 WHERE  start_ts < ? AND end_ts > ?
                   AND  url IS NOT NULL AND url != ''
                 GROUP  BY url

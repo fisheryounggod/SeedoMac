@@ -29,15 +29,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var autoSummaryTimer: Timer?
     private var cancellables = Set<AnyCancellable>()
     private var notificationObservers: [NSObjectProtocol] = []
+    private var deepFocusScreenObserver: NSObjectProtocol?
     private var isStatsRefreshInFlight = false
+    private var wasTrackingBeforeAFK = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         loadSettings()
+        applyAppAppearance()
         setupMenuBar()
         startTracker()
         
         // Init Break Scheduler
-        _ = BreakScheduler.shared
+        let scheduler = BreakScheduler.shared
+        scheduler.onBeforeSessionSnapshot = { [weak self] in
+            self?.tracker.flushSync()
+        }
         setupBreakObserver()
         
         scheduleUIRefresh()
@@ -78,8 +84,28 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .sink { [weak self] _ in
                 guard let self = self else { return }
                 self.tracker.syncSettings(from: self.appState)
+                self.updateMenuBarIcon()
             }
             .store(in: &cancellables)
+
+        appState.$appearance
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.applyAppAppearance()
+            }
+            .store(in: &cancellables)
+    }
+
+    private func applyAppAppearance() {
+        switch appState.appearance {
+        case "light":
+            NSApp.appearance = NSAppearance(named: .aqua)
+        case "dark":
+            NSApp.appearance = NSAppearance(named: .darkAqua)
+        default:
+            NSApp.appearance = nil
+        }
     }
 
     private func setupBreakObserver() {
@@ -128,9 +154,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         notificationObservers.append(afkReturnObserver)
 
         let afkThresholdObserver = NotificationCenter.default.addObserver(forName: .afkThresholdReached, object: nil, queue: .main) { [weak self] note in
-            if let endTs = note.userInfo?["endTs"] as? Int64 {
-                self?.handleAFKThresholdReached(endTs: endTs)
-            }
+            let idleSecs = note.userInfo?["idleSecs"] as? Double
+            self?.handleAFKThresholdReached(idleSecs: idleSecs)
         }
         notificationObservers.append(afkThresholdObserver)
 
@@ -140,30 +165,23 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         notificationObservers.append(sessionSaveObserver)
     }
 
-    private func handleAFKThresholdReached(endTs: Int64) {
-        // 1. Close break overlay if open
+    private func handleAFKThresholdReached(idleSecs: Double?) {
+        // 1. Close break overlay if open while the user walked away
         if breakOverlayController != nil {
             breakOverlayController?.close()
             breakOverlayController = nil
-            // Ensure we reset the scheduler state so it doesn't get stuck
             BreakScheduler.shared.isBreakInProgress = false
         }
 
-        // 2. Retroactive pause: subtract AFK threshold from current timer
+        // 2. Retroactively subtract idle time from the focus timer without triggering a 0m popup;
+        // the AFK return dialog will appear with the true [departure, return] range once the user returns.
         let scheduler = BreakScheduler.shared
-        scheduler.workElapsedSecsDetailed = max(0, scheduler.workElapsedSecsDetailed - appState.afkThresholdSecs)
+        let rollbackSecs = idleSecs ?? appState.afkThresholdSecs
+        scheduler.workElapsedSecsDetailed = max(0, scheduler.workElapsedSecsDetailed - rollbackSecs)
+        scheduler.savePersistence()
 
-        // Force stop tracking in appState
+        wasTrackingBeforeAFK = true
         appState.isTracking = false
-        appState.currentSessionStartMs = endTs
-        
-        // Show the AFK record popup (reusing showAFKReturnPopup logic but for threshold exit)
-        // We backward-calculate a start time or just uses current session start
-        let startTs = appState.currentSessionStartMs
-        showAFKReturnPopup(start: startTs, end: endTs)
-        
-        // Notify others
-        NotificationCenter.default.post(name: .workSessionDidSave, object: nil)
     }
 
     private func showBreakOverlay(
@@ -209,6 +227,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statsRefreshTimer?.invalidate()
         obsidianImportTimer?.invalidate()
         autoSummaryTimer?.invalidate()
+        if let deepFocusScreenObserver {
+            NotificationCenter.default.removeObserver(deepFocusScreenObserver)
+            self.deepFocusScreenObserver = nil
+        }
         tracker?.stop()
         cancellables.removeAll()
         notificationObservers.forEach(NotificationCenter.default.removeObserver)
@@ -289,7 +311,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             rootView: TodayView(appState: appState, openDashboard: { [weak self] tab in
                 self?.openDashboard(tab: tab)
             })
-            .preferredColorScheme(colorScheme)
         )
     }
 
@@ -313,7 +334,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func scheduleUIRefresh() {
         refreshTimer?.invalidate()
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            self?.updateMenuBarIcon()
+            guard let self, self.appState.isTracking else { return }
+            self.updateMenuBarIcon()
         }
         if let refreshTimer {
             RunLoop.main.add(refreshTimer, forMode: .common)
@@ -479,7 +501,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let displayMins = scheduler.timerMode == .countdown
             ? max(0, (total - elapsed) / 60)
             : elapsed / 60
-        let progress = min(1.0, Double(elapsed) / Double(total))
+        let progress = min(1.0, Double(elapsed) / Double(max(1, total)))
         
         // Pulse effect implementation: vary scale between 0.9 and 1.1 if tracking
         let pulseScale: CGFloat
@@ -551,6 +573,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func checkAccessibilityPermission() {
+        guard !AppSandboxHelper.isSandboxed else {
+            appState.hasAccessibilityPermission = false
+            return
+        }
         appState.hasAccessibilityPermission = WindowInfoProvider.isPermissionGranted
         if !appState.hasAccessibilityPermission {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
@@ -714,11 +740,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func stopAndRecord() {
         appState.isTracking = false
         let scheduler = BreakScheduler.shared
-        if !scheduler.boundTaskTitle.isEmpty {
-            // Flush the last foreground-app event before the work session
-            // snapshots its top apps.
-            tracker.reset()
-        }
         if scheduler.stopAndRecordBoundTask(completion: { [weak self] result in
             if case .success = result {
                 self?.refreshTodayStats()
@@ -733,7 +754,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             showManualRecord(duration: nil)
             return
         }
-        let duration = appState.currentDurationSecs
+        let duration = max(scheduler.totalElapsedSecs, appState.currentDurationSecs)
         resetTracking()
         showManualRecord(duration: duration)
     }
@@ -770,32 +791,59 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         BreakScheduler.shared.enterDeepFocusSurface()
         
         if deepFocusWindows.isEmpty {
-            for screen in NSScreen.screens {
-                let isPrimary = screen == NSScreen.main
-                let view = DeepFocusView(appState: appState, onClose: { [weak self] in
-                    self?.closeDeepFocusWindows()
-                }, isPrimary: isPrimary)
-                
-                let controller = NSHostingController(rootView: view)
-                let window = KeyWindow(contentViewController: controller)
-                window.styleMask = [.borderless, .fullSizeContentView]
-                window.level = .screenSaver // Absolute top level
-                window.isOpaque = false
-                window.backgroundColor = .clear
-                window.hasShadow = false
-                window.collectionBehavior = [.canJoinAllSpaces]
-                window.setFrame(screen.frame, display: true)
-                
-                let winController = NSWindowController(window: window)
-                deepFocusWindows.append(winController)
-                winController.showWindow(nil)
+            rebuildDeepFocusWindows()
+            deepFocusScreenObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didChangeScreenParametersNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self, self.appState.isDeepFocusActive else { return }
+                self.rebuildDeepFocusWindows()
             }
         }
         
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    private func rebuildDeepFocusWindows() {
+        for controller in deepFocusWindows {
+            controller.close()
+        }
+        deepFocusWindows.removeAll()
+
+        let screens = NSScreen.screens
+        let primaryScreen = NSScreen.main ?? screens.first
+        for screen in screens {
+            let isPrimary = (screen == primaryScreen)
+            let view = DeepFocusView(appState: appState, onClose: { [weak self] in
+                self?.closeDeepFocusWindows()
+            }, isPrimary: isPrimary)
+
+            let controller = NSHostingController(rootView: view)
+            let window = KeyWindow(contentViewController: controller)
+            window.styleMask = [.borderless, .fullSizeContentView]
+            window.level = .screenSaver // Absolute top level
+            window.isOpaque = false
+            window.backgroundColor = .clear
+            window.hasShadow = false
+            window.collectionBehavior = [.canJoinAllSpaces]
+            window.setFrame(screen.frame, display: true)
+
+            let winController = NSWindowController(window: window)
+            deepFocusWindows.append(winController)
+            if isPrimary {
+                winController.showWindow(nil)
+            } else {
+                window.orderFrontRegardless()
+            }
+        }
+    }
+
     private func closeDeepFocusWindows() {
+        if let deepFocusScreenObserver {
+            NotificationCenter.default.removeObserver(deepFocusScreenObserver)
+            self.deepFocusScreenObserver = nil
+        }
         for controller in deepFocusWindows {
             controller.close()
         }
@@ -872,7 +920,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 BreakScheduler.shared.resetWork()
             }
         }
-        appState.isTracking = true
+        if wasTrackingBeforeAFK {
+            appState.isTracking = true
+            wasTrackingBeforeAFK = false
+        }
     }
 
     func showTransientAISummary(context: String, label: String, onSave: ((String) -> Void)? = nil) {
@@ -905,18 +956,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Resets the current tracking session to zero — used for 'Record and Reset'
     func resetTracking() {
-        tracker.reset()
         BreakScheduler.shared.resetWork() // Reset break countdown too
         appState.currentSessionStartMs = Int64(Date().timeIntervalSince1970 * 1000)
-        refreshTodayStats()
-        updateMenuBarIcon()
-    }
-
-    private var colorScheme: ColorScheme? {
-        switch appState.appearance {
-        case "light": return .light
-        case "dark": return .dark
-        default: return nil
+        tracker.reset { [weak self] in
+            self?.refreshTodayStats()
         }
+        updateMenuBarIcon()
     }
 }

@@ -30,7 +30,7 @@ final class WorkSessionStore {
         if let session = try db.read({ d in try WorkSession.fetchOne(d, key: id) }) {
             CalendarSyncService.shared.delete(session: session)
         }
-        try db.write { d in try WorkSession.deleteOne(d, key: id) }
+        _ = try db.write { d in try WorkSession.deleteOne(d, key: id) }
     }
 
     /// Fetches sessions starting within the given timestamp range (Unix ms).
@@ -45,13 +45,15 @@ final class WorkSessionStore {
 
     func focusedDuration(from startMs: Int64, to endMs: Int64) throws -> Double {
         try db.read { d in
-            try Double.fetchOne(d, sql: """
+            let hasIsFocus = (try? d.columns(in: "categories").contains(where: { $0.name == "is_focus" })) ?? false
+            let categoryFilter = hasIsFocus
+                ? "SELECT id FROM categories WHERE is_focus = 1"
+                : "SELECT id FROM categories WHERE id = 'focus' OR name LIKE '%专注%'"
+            return try Double.fetchOne(d, sql: """
                 SELECT COALESCE(SUM(MAX(0, end_ts - start_ts)) / 1000.0, 0)
                 FROM work_sessions
                 WHERE start_ts >= ? AND start_ts < ?
-                  AND category_id IN (
-                      SELECT id FROM categories WHERE name LIKE '%专注%'
-                  )
+                  AND (category_id = 'focus' OR category_id IN (\(categoryFilter)))
             """, arguments: [startMs, endMs]) ?? 0
         }
     }

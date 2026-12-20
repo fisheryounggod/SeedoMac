@@ -14,6 +14,7 @@ struct SettingsView: View {
     @State private var autostartEnabled = false
     @State private var apiKeyMasked = true
     @State private var obsidianVaultPath: String = ""
+    @State private var obsidianDailyNoteTemplate: String = ObsidianImporter.defaultDailyNoteTemplate
     @State private var obsidianAutoImport: Bool = false
     @State private var obsidianImportRegex: String = ""
     @State private var obsidianExportSessions: Bool = false
@@ -38,13 +39,14 @@ struct SettingsView: View {
     @State private var autoExportInterval: Int = 24
     @State private var autoExportPath: String = ""
     @State private var globalShortcutsEnabled: Bool = true
+    @State private var categorySaveTasks: [String: DispatchWorkItem] = [:]
     @State private var saveStatus: String? = nil
 
-    private let providers: [(String, String, String)] = [
-        ("openai", "OpenAI", "https://api.openai.com/v1"),
-        ("deepseek", "DeepSeek", "https://api.deepseek.com"),
-        ("anthropic", "Anthropic", "https://api.anthropic.com/v1"),
-        ("custom", "Custom", "")
+    private let providers: [(String, String, String, String)] = [
+        ("openai", "OpenAI", "https://api.openai.com/v1", "gpt-4o-mini"),
+        ("deepseek", "DeepSeek", "https://api.deepseek.com", "deepseek-chat"),
+        ("anthropic", "Anthropic", "https://api.anthropic.com/v1", "claude-3-5-sonnet-latest"),
+        ("custom", "Custom", "", "")
     ]
 
     var body: some View {
@@ -57,8 +59,10 @@ struct SettingsView: View {
                 
 
 
-                Toggle("开启专注时同步系统专注模式 (DND)", isOn: $enableMacFocusMode)
-                    .help("在专注时间（包含 Deep Focus）自动打开系统勿扰模式，并在休息时间自动恢复")
+                if !AppSandboxHelper.isSandboxed {
+                    Toggle("开启专注时同步系统专注模式 (DND)", isOn: $enableMacFocusMode)
+                        .help("在专注时间（包含 Deep Focus）自动打开系统勿扰模式，并在休息时间自动恢复")
+                }
 
                 HStack {
                     Text("专注间隔 / 分")
@@ -113,7 +117,7 @@ struct SettingsView: View {
                     .padding(.vertical, 8)
                 }
                 
-                if !appState.hasAccessibilityPermission {
+                if !AppSandboxHelper.isSandboxed && !appState.hasAccessibilityPermission {
                     HStack {
                         Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.yellow)
                         Text("需授予辅助功能权限以获取窗口标题").font(.caption2)
@@ -131,6 +135,15 @@ struct SettingsView: View {
                             ForEach(providers, id: \.0) { p in Text(p.1).tag(p.0) }
                         }
                         .pickerStyle(.segmented)
+                        .onChange(of: provider) { newProvider in
+                            guard let match = providers.first(where: { $0.0 == newProvider }),
+                                  newProvider != "custom" else { return }
+                            baseURL = match.2
+                            let knownDefaults = Set(providers.map { $0.3 }.filter { !$0.isEmpty })
+                            if model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || knownDefaults.contains(model) {
+                                model = match.3
+                            }
+                        }
                         
                         TextField("模型 (Model)", text: $model)
                             .textFieldStyle(.roundedBorder)
@@ -176,12 +189,18 @@ struct SettingsView: View {
                         Divider().padding(.vertical, 4)
                         
                         // --- 导入 ---
-                        Text("导入设置").font(.caption.bold()).foregroundStyle(.secondary)
-                        Text("导入匹配正则").font(.caption).foregroundStyle(.secondary)
-                        TextField("", text: $obsidianImportRegex)
+                        Text("日记路径模板").font(.caption).foregroundStyle(.secondary)
+                        TextField(ObsidianImporter.defaultDailyNoteTemplate, text: $obsidianDailyNoteTemplate)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 11, design: .monospaced))
-                        Text("捕获组: $1=时, $2=分, $3=内容 | 需含 #log 或 #记录 标签").font(.system(size: 9)).foregroundStyle(.secondary)
+                        Text("支持变量: {yyyyMMdd}, {yyyy-MM-dd}, {yyyy}, {MM}, {dd}").font(.system(size: 9)).foregroundStyle(.secondary)
+
+                        Text("导入设置").font(.caption.bold()).foregroundStyle(.secondary)
+                        Text("导入匹配正则").font(.caption).foregroundStyle(.secondary)
+                        TextField(ObsidianImporter.defaultImportPattern, text: $obsidianImportRegex)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11, design: .monospaced))
+                        Text("5 捕获组: $1=时, $2=分, $3=分类, $4=内容, $5=分钟数；也兼容 3 捕获组 ($1=时, $2=分, $3=内容)").font(.system(size: 9)).foregroundStyle(.secondary)
                         Toggle("自动导入今日日记", isOn: $obsidianAutoImport)
                         HStack {
                             Button("立即导入") { importObsidianNow() }
@@ -293,7 +312,7 @@ struct SettingsView: View {
                 DisclosureGroup("全局快捷键") {
                     VStack(spacing: 10) {
                         Toggle("启用全局快捷键", isOn: $globalShortcutsEnabled)
-                            .help("关闭后，快捷键只在 Seedo 的窗口和菜单中生效")
+                            .help("关闭后，快捷键只在 Seedory 的窗口和菜单中生效")
                         HStack {
                             Text("开始/暂停专注")
                             Spacer()
@@ -364,8 +383,15 @@ struct SettingsView: View {
                                 )).labelsHidden().frame(width: 30)
                                 TextField("名称", text: $cat.name)
                                     .textFieldStyle(.plain)
-                                    .onSubmit { saveCategory(cat) }
-                                    .onChange(of: cat.name) { _ in saveCategory(cat) }
+                                    .onSubmit { saveCategoryDebounced(cat, immediate: true) }
+                                    .onChange(of: cat.name) { _ in saveCategoryDebounced(cat, immediate: false) }
+                                Toggle("计入专注", isOn: Binding(
+                                    get: { cat.isFocus },
+                                    set: { updateCategoryIsFocus(id: cat.id, isFocus: $0) }
+                                ))
+                                .toggleStyle(.checkbox)
+                                .font(.caption)
+                                .help("计入今日专注总时长")
                                 Button { deleteCategory(cat) } label: { Image(systemName: "trash").foregroundStyle(.red) }.buttonStyle(.plain)
                             }
                         }
@@ -440,7 +466,7 @@ struct SettingsView: View {
                                     .textFieldStyle(.roundedBorder).disabled(true)
                                 Button("选取目录") { pickAutoExportFolder() }
                             }
-                            Text("备份文件将以 SeedoAutoBackup_yyyyMMdd_HHmm.json 格式保存").font(.system(size: 9)).foregroundStyle(.secondary)
+                            Text("备份文件将以 SeedoryAutoBackup_yyyyMMdd_HHmm.json 格式保存").font(.system(size: 9)).foregroundStyle(.secondary)
                         }
                     }
                     .padding(.vertical, 8)
@@ -474,9 +500,14 @@ struct SettingsView: View {
         afkMinutes = appState.afkThresholdSecs / 60
         autostartEnabled = (SMAppService.mainApp.status == .enabled)
         obsidianVaultPath = AppDatabase.shared.setting(for: "obsidian_vault_path") ?? ""
+        obsidianDailyNoteTemplate = AppDatabase.shared.setting(for: "obsidian_daily_note_template") ?? ObsidianImporter.defaultDailyNoteTemplate
         obsidianAutoImport = (AppDatabase.shared.setting(for: "obsidian_auto_import") == "true")
-        let defaultRegex = #"^\s*-\s+(\d{1,2}):(\d{2})\s+(.+?)\s*$"#
-        obsidianImportRegex = AppDatabase.shared.setting(for: "obsidian_import_regex") ?? defaultRegex
+        let savedRegex = AppDatabase.shared.setting(for: "obsidian_import_regex")
+        if let savedRegex, !savedRegex.isEmpty {
+            obsidianImportRegex = savedRegex
+        } else {
+            obsidianImportRegex = ObsidianImporter.defaultImportPattern
+        }
         obsidianExportSessions = (AppDatabase.shared.setting(for: "obsidian_export_sessions") == "true")
         autoSummaryEnabled = (AppDatabase.shared.setting(for: "auto_summary_enabled") == "true")
         breakPreAIEnabled = (AppDatabase.shared.setting(for: "break_pre_ai_enabled") == "true")
@@ -531,14 +562,26 @@ struct SettingsView: View {
         } else {
             KeychainHelper.saveAPIKey(apiKey)
         }
-        AppDatabase.shared.saveSetting(key: "ai_base_url", value: baseURL)
-        AppDatabase.shared.saveSetting(key: "ai_model", value: model)
+        let normalizedBaseURL = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
+        baseURL = normalizedBaseURL
+        AppDatabase.shared.saveSetting(key: "ai_base_url", value: normalizedBaseURL)
+        AppDatabase.shared.saveSetting(key: "ai_model", value: model.trimmingCharacters(in: .whitespacesAndNewlines))
         AppDatabase.shared.saveSetting(key: "afk_threshold_secs", value: String(afkMinutes * 60))
         AppDatabase.shared.saveSetting(key: "redact_titles", value: appState.isRedactTitles ? "true" : "false")
         AppDatabase.shared.saveSetting(key: "obsidian_vault_path", value: obsidianVaultPath)
+        let normalizedTemplate = obsidianDailyNoteTemplate.trimmingCharacters(in: .whitespacesAndNewlines)
+        AppDatabase.shared.saveSetting(
+            key: "obsidian_daily_note_template",
+            value: normalizedTemplate.isEmpty ? ObsidianImporter.defaultDailyNoteTemplate : normalizedTemplate
+        )
         AppDatabase.shared.saveSetting(key: "obsidian_auto_import",
                                        value: obsidianAutoImport ? "true" : "false")
-        AppDatabase.shared.saveSetting(key: "obsidian_import_regex", value: obsidianImportRegex)
+        let normalizedRegex = obsidianImportRegex.trimmingCharacters(in: .whitespacesAndNewlines)
+        AppDatabase.shared.saveSetting(
+            key: "obsidian_import_regex",
+            value: normalizedRegex == ObsidianImporter.defaultImportPattern ? "" : normalizedRegex
+        )
         AppDatabase.shared.saveSetting(key: "obsidian_export_sessions", value: obsidianExportSessions ? "true" : "false")
         AppDatabase.shared.saveSetting(key: "auto_summary_enabled",
                                        value: autoSummaryEnabled ? "true" : "false")
@@ -583,7 +626,7 @@ struct SettingsView: View {
 
         appState.afkThresholdSecs = afkMinutes * 60
         NotificationCenter.default.post(name: .settingsDidSave, object: nil)
-        saveStatus = "Saved ✓"
+        saveStatus = "已保存 ✓"
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { saveStatus = nil }
     }
 
@@ -595,6 +638,16 @@ struct SettingsView: View {
         panel.message = "选择 Obsidian Vault 根目录"
         if panel.runModal() == .OK, let url = panel.url {
             obsidianVaultPath = url.path
+            if let bookmarkData = try? url.bookmarkData(
+                options: .withSecurityScope,
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            ) {
+                AppDatabase.shared.saveSetting(
+                    key: "obsidian_vault_bookmark",
+                    value: bookmarkData.base64EncodedString()
+                )
+            }
         }
     }
 
@@ -710,7 +763,7 @@ struct SettingsView: View {
     }
     
     private func addCategory() {
-        var new = SessionCategory(id: UUID().uuidString, name: "新分类", colorHex: "#4A90D9", displayOrder: categories.count)
+        var new = SessionCategory(id: UUID().uuidString, name: "新分类", colorHex: "#4A90D9", displayOrder: categories.count, isFocus: false)
         do {
             try AppDatabase.shared.write { db in
                 try new.insert(db)
@@ -721,21 +774,47 @@ struct SettingsView: View {
         } catch { print("Failed to add category: \(error)") }
     }
     
+    private func saveCategoryDebounced(_ cat: SessionCategory, immediate: Bool) {
+        categorySaveTasks[cat.id]?.cancel()
+        if immediate {
+            saveCategory(cat)
+            return
+        }
+        let work = DispatchWorkItem { [cat] in
+            saveCategory(cat)
+        }
+        categorySaveTasks[cat.id] = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+    }
+
     private func saveCategory(_ cat: SessionCategory) {
         var mutableCat = cat
-        do {
-            try AppDatabase.shared.write { db in
-                try mutableCat.update(db)
-            }
-            SessionCategory.invalidateCache()
-            NotificationCenter.default.post(name: .settingsDidSave, object: nil)
-        } catch { print("Failed to save category: \(error)") }
+        DispatchQueue.global(qos: .utility).async {
+            do {
+                try AppDatabase.shared.write { db in
+                    try mutableCat.update(db)
+                }
+                SessionCategory.invalidateCache()
+                DispatchQueue.main.async {
+                    NotificationCenter.default.post(name: .workSessionDidSave, object: nil)
+                }
+            } catch { print("Failed to save category: \(error)") }
+        }
     }
     
     private func updateCategoryColor(id: String, newHex: String) {
         guard let cat = categories.first(where: { $0.id == id }) else { return }
-        let updated = SessionCategory(id: cat.id, name: cat.name, colorHex: newHex, displayOrder: cat.displayOrder)
+        let updated = SessionCategory(id: cat.id, name: cat.name, colorHex: newHex, displayOrder: cat.displayOrder, isFocus: cat.isFocus)
 
+        if let idx = categories.firstIndex(where: { $0.id == id }) {
+            categories[idx] = updated
+        }
+        saveCategory(updated)
+    }
+
+    private func updateCategoryIsFocus(id: String, isFocus: Bool) {
+        guard let cat = categories.first(where: { $0.id == id }) else { return }
+        let updated = SessionCategory(id: cat.id, name: cat.name, colorHex: cat.colorHex, displayOrder: cat.displayOrder, isFocus: isFocus)
         if let idx = categories.firstIndex(where: { $0.id == id }) {
             categories[idx] = updated
         }

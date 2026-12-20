@@ -1,4 +1,4 @@
-# Recordoo macOS App Store 发布完整教程
+# Seedory macOS App Store 发布完整教程
 
 ## 1. 发布链路
 
@@ -23,9 +23,9 @@
 发布前统一以下字段：
 
 - `PRODUCT_BUNDLE_IDENTIFIER`: `tech.seedo.mac`
-- App Store 版本：`CFBundleShortVersionString`，例如 `2.3.8`
-- Build 号：`CFBundleVersion`，例如 `238`
-- 产品名：Xcode target 的 `PRODUCT_NAME`，Recordoo 当前最终可执行文件名为 `Recordoo`
+- App Store 版本：`CFBundleShortVersionString`，例如 `2.3.13`
+- Build 号：`CFBundleVersion`，例如 `243`
+- 产品名：Xcode target 的 `PRODUCT_NAME`，Seedory 当前最终可执行文件名为 `Seedory`
 
 每次重新上传都必须增加 Build 号。同一版本可有多个 Build，但同一 Build 号不能重复上传。
 
@@ -38,7 +38,7 @@ Mac App Store 主可执行文件必须包含：
 <true/>
 ```
 
-Recordoo 当前功能还需要：
+Seedory 当前功能还需要：
 
 ```xml
 <key>com.apple.security.network.client</key>
@@ -52,15 +52,15 @@ Recordoo 当前功能还需要：
 不要只看源 `entitlements` 文件。Archive 或导出后必须检查最终 App：
 
 ```sh
-codesign -d --entitlements - Recordoo.app
-codesign --verify --deep --strict --verbose=2 Recordoo.app
+codesign -d --entitlements - Seedory.app
+codesign --verify --deep --strict --verbose=2 Seedory.app
 ```
 
 错误 `90296 App sandbox not enabled` 说明最终签名产物中没有沙盒 entitlement，不是说 Xcode 界面上没有勾选。
 
 ### Accessibility 风险
 
-Recordoo 使用 Accessibility API 读取其他应用窗口标题和浏览器 URL。开启 App Sandbox 后，必须用 Release 构建真实回归这两项功能。上传校验通过不代表跨进程访问仍然有效。
+Seedory（`SeedoryDirect` 直发版）使用 Accessibility API 读取其他应用窗口标题和浏览器 URL；`Seedory` App Store 沙盒版通过 `APP_STORE_SANDBOX` 禁用该项。上架前仍应使用 Release 沙盒构建回归日历、文件书签与网络功能。
 
 ## 4. Info.plist 必要项
 
@@ -74,7 +74,7 @@ Mac App Store 要求有效的应用分类 UTI：
 错误 `90242` 就是最终 `Info.plist` 缺少此项。验证时读产物，不读源文件：
 
 ```sh
-plutil -p Recordoo.app/Contents/Info.plist
+plutil -p Seedory.app/Contents/Info.plist
 ```
 
 如果应用只使用 Apple 操作系统提供的 HTTPS/TLS，而没有实现自有或非豁免加密算法，可在核实后添加：
@@ -109,7 +109,7 @@ macOS 应用截图可使用以下尺寸：
 
 - 不拉伸 UI。
 - 原图不是 16:10 时，优先等比缩放并用与应用背景一致的颜色补边。
-- 裁切前检查四角按钮；Recordoo 的左上模式按钮和右上关闭按钮容易被误裁。
+- 裁切前检查四角按钮；Seedory 的左上模式按钮和右上关闭按钮容易被误裁。
 - 上传后以 App Store Connect 显示的文件名和数量为准。
 - 应优先使用真实 App 截图。如果使用生成或修饰的界面图，必须与真实功能、文案和布局一致，不能展示 App 中不存在的功能。
 
@@ -122,7 +122,7 @@ identify -format '%w x %h\n' output_1280x800.png
 
 ## 7. 公开隐私政策与支持页
 
-macOS App 必须提供公开可访问的 Privacy Policy URL，版本页还必须有 Support URL。Recordoo 使用 GitHub Pages：
+macOS App 必须提供公开可访问的 Privacy Policy URL，版本页还必须有 Support URL。Seedory 使用 GitHub Pages：
 
 - Privacy: `https://fisheryounggod.github.io/SeedoMac/privacy.html`
 - Support: `https://fisheryounggod.github.io/SeedoMac/support.html`
@@ -163,7 +163,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' \
 - Version。
 - Copyright。
 
-Recordoo 当前元数据要点：
+Seedory 当前元数据要点：
 
 - 定位：macOS 专注管理与工作复盘工具。
 - 主要功能：番茄钟/正计时、休息提醒、活动追踪、离开检测、数据统计、AI 复盘、Obsidian 工作流。
@@ -180,7 +180,7 @@ App Store Connect 分类与 `Info.plist` 分类都要设置，它们是两个独
 
 ### Content Rights
 
-Recordoo 会在用户授权下访问日历、浏览器域名、窗口标题和 Obsidian 内容，因此保守申报为：
+Seedory 会在用户授权下访问日历、用户所选目录和 Obsidian 内容，因此保守申报为：
 
 `Yes, this app has the necessary rights to its third-party content.`
 
@@ -188,7 +188,7 @@ Recordoo 会在用户授权下访问日历、浏览器域名、窗口标题和 O
 
 ### 年龄分级
 
-Recordoo 不含社交、聊天、广告、无限制网页浏览、暴力、性内容或赌博。但休息提醒包含“起身活动、放松眼睛和肩颈”等生活方式建议，因此：
+Seedory 不含社交、聊天、广告、无限制网页浏览、暴力、性内容或赌博。但休息提醒包含“起身活动、放松眼睛和肩颈”等生活方式建议，因此：
 
 - `Health or Wellness Topics`: Yes
 - `Medical or Treatment Information`: None
@@ -200,7 +200,7 @@ Recordoo 不含社交、聊天、广告、无限制网页浏览、暴力、性�
 
 Apple 的问卷对“Collect”的定义是：数据离开设备，且开发者或集成代码的第三方伙伴能在完成实时请求所需时间之外继续访问。
 
-Recordoo 当前：
+Seedory 当前：
 
 - 没有广告或分析 SDK。
 - 没有开发者运营的数据接收服务器。
@@ -218,7 +218,7 @@ Recordoo 当前：
 
 版本页需要：
 
-- 选择已处理完的 Build，Recordoo 当前为 `2.3.8 (238)`。
+- 选择已处理完的 Build，Seedory 当前版本为 `2.3.13 (243)`。
 - 如果 App 不需要登录，取消 `Sign-in required`，不要留空用户名和密码。
 - 填写审核联系人姓名、电话和邮箱。
 - Notes 中可说明 Accessibility、日历、用户选择文件、AI 自配置等功能的测试步骤。
@@ -278,7 +278,7 @@ Recordoo 当前：
 | Support URL required | 当前本地化的 Support URL 为空 | 在版本页选中对应语言后填写并 Save |
 | Missing Compliance | Build 的加密出口合规未声明 | 根据真实加密用法回答；如符合豁免条件，在 Info.plist 正确设置 `ITSAppUsesNonExemptEncryption` |
 
-## 14. 本次 Recordoo 发布状态
+## 14. 本次 Seedory 发布状态
 
 截至 2026-08-28：
 

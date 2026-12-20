@@ -23,9 +23,15 @@ final class SessionBuffer {
             } ?? false
 
             if sameSession {
-                _currentEvent?.endTs = nowMs
+                let prevEnd = _currentEvent?.endTs ?? nowMs
+                _currentEvent?.endTs = max(prevEnd, nowMs)
             } else {
-                if let finished = _currentEvent {
+                if var finished = _currentEvent {
+                    // Extend the previous event up to the switch timestamp if continuous
+                    // (<= 5s gap), so app switching doesn't lose 1s per transition.
+                    if nowMs > finished.endTs && (nowMs - finished.endTs) <= 5_000 {
+                        finished.endTs = nowMs
+                    }
                     _pending.append(finished)
                 }
                 var newEvent = Event(startTs: nowMs, endTs: nowMs, appOrDomain: app,
@@ -48,8 +54,8 @@ final class SessionBuffer {
     func flushAll() {
         var toFlush: [Event] = []
         queue.sync {
+            toFlush = _pending
             if let curr = _currentEvent { toFlush.append(curr) }
-            toFlush += _pending
             _currentEvent = nil
             _pending.removeAll()
         }

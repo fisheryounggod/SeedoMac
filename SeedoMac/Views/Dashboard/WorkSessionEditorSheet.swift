@@ -90,6 +90,12 @@ struct WorkSessionEditorSheet: View {
                 }
             }
 
+            if session.endTs <= session.startTs {
+                Text("结束时间必须晚于开始时间。")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+
             HStack {
                 Spacer()
                 Button("取消") { onCancel() }.buttonStyle(SeedoButtonStyle())
@@ -97,6 +103,7 @@ struct WorkSessionEditorSheet: View {
                     onSave(session)
                 }
                     .buttonStyle(SeedoButtonStyle(prominent: true))
+                    .disabled(session.endTs <= session.startTs)
                     .keyboardShortcut(.defaultAction)
             }
         }

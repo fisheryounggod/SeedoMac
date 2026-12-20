@@ -77,20 +77,22 @@ struct WorkSession: Identifiable, Codable, FetchableRecord, MutablePersistableRe
     var isManual: Bool = false
     var title: String = ""
     var categoryId: String? = nil
+    var calendarEventId: String? = nil
 
     static let databaseTableName = "work_sessions"
 
     enum CodingKeys: String, CodingKey {
         case id
-        case startTs   = "start_ts"
-        case endTs     = "end_ts"
-        case topAppsJson = "top_apps_json"
+        case startTs         = "start_ts"
+        case endTs           = "end_ts"
+        case topAppsJson     = "top_apps_json"
         case summary
         case outcome
-        case createdAt = "created_at"
-        case isManual  = "is_manual"
+        case createdAt       = "created_at"
+        case isManual        = "is_manual"
         case title
-        case categoryId = "category_id"
+        case categoryId      = "category_id"
+        case calendarEventId = "calendar_event_id"
     }
 
     mutating func didInsert(_ inserted: InsertionSuccess) {
@@ -98,6 +100,11 @@ struct WorkSession: Identifiable, Codable, FetchableRecord, MutablePersistableRe
     }
 
     var durationSecs: Double { Double(max(0, endTs - startTs)) / 1000.0 }
+
+    /// Primary display title (historical schema stores title in `summary`).
+    var displayTitle: String { summary }
+    /// Session notes/details (historical schema stores notes in `title`).
+    var notesText: String { title }
 
     /// Decodes the topAppsJson into [AppStat] models.
     var topApps: [AppStat] {
@@ -171,15 +178,17 @@ struct SessionCategory: Identifiable, Hashable, Codable, FetchableRecord, Mutabl
     var name: String
     var colorHex: String
     var displayOrder: Int = 0
+    var isFocus: Bool = false
     
     var color: Color { Color(hex: colorHex) }
     var hex: String { colorHex }
     
-    init(id: String, name: String, colorHex: String, displayOrder: Int = 0) {
+    init(id: String, name: String, colorHex: String, displayOrder: Int = 0, isFocus: Bool? = nil) {
         self.id = id
         self.name = name
         self.colorHex = colorHex
         self.displayOrder = displayOrder
+        self.isFocus = isFocus ?? (id == "focus" || name.contains("专注"))
     }
     
     static let databaseTableName = "categories"
@@ -188,6 +197,17 @@ struct SessionCategory: Identifiable, Hashable, Codable, FetchableRecord, Mutabl
         case id, name
         case colorHex = "color"
         case displayOrder = "display_order"
+        case isFocus = "is_focus"
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try container.decode(String.self, forKey: .id)
+        let name = try container.decode(String.self, forKey: .name)
+        let colorHex = try container.decode(String.self, forKey: .colorHex)
+        let displayOrder = try container.decodeIfPresent(Int.self, forKey: .displayOrder) ?? 0
+        let decodedFocus = try container.decodeIfPresent(Bool.self, forKey: .isFocus)
+        self.init(id: id, name: name, colorHex: colorHex, displayOrder: displayOrder, isFocus: decodedFocus)
     }
     
     private static let cacheLock = NSLock()

@@ -13,7 +13,7 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        window.title = "Seedo"
+        window.title = "Seedory"
         window.minSize = NSSize(width: 640, height: 480)
         window.center()
         window.isReleasedWhenClosed = false
@@ -22,7 +22,6 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate {
         window.delegate = self
         window.contentViewController = NSHostingController(
             rootView: DashboardView(appState: appState)
-                .preferredColorScheme(appState.appearance == "light" ? .light : (appState.appearance == "dark" ? .dark : nil))
         )
     }
 
@@ -44,7 +43,7 @@ class SettingsWindowController: NSWindowController, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        window.title = "Seedo Settings"
+        window.title = "Seedory Settings"
         window.center()
         window.isReleasedWhenClosed = false
         window.tabbingMode = .disallowed
@@ -55,7 +54,6 @@ class SettingsWindowController: NSWindowController, NSWindowDelegate {
         let hostingController = NSHostingController(
             rootView: SettingsView(appState: appState)
                 .frame(minWidth: 400, minHeight: 400)
-                .preferredColorScheme(appState.appearance == "light" ? .light : (appState.appearance == "dark" ? .dark : nil))
         )
         window.contentViewController = hostingController
     }
@@ -95,7 +93,6 @@ final class ManualRecordWindowController: NSWindowController, NSWindowDelegate {
                     if case .success = result { self?.close() }
                 }
             }, onCancel: { [weak self] in self?.close() })
-            .preferredColorScheme(appState.appearance == "light" ? .light : (appState.appearance == "dark" ? .dark : nil))
         )
         window.isOpaque = true
     }

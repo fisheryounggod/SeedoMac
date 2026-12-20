@@ -2,11 +2,13 @@
 set -e
 
 # Configuration
-APP_NAME="Seedo"
+APP_NAME="Seedory"
+SCHEME="${SCHEME:-SeedoryDirect}"
 BUNDLE_ID="tech.seedo.mac"
 PROJECT_DIR=$(pwd)
 BUILD_DIR="${PROJECT_DIR}/build"
-DMG_NAME="Seedo_v2.3.12.dmg"
+VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "${PROJECT_DIR}/SeedoMac/Info.plist")
+DMG_NAME="${APP_NAME}_v${VERSION}.dmg"
 ARCHIVE_PATH="${BUILD_DIR}/${APP_NAME}.xcarchive"
 EXPORT_PATH="${BUILD_DIR}/Export"
 APP_PATH="${EXPORT_PATH}/${APP_NAME}.app"
@@ -30,10 +32,10 @@ else
 fi
 
 # 2. Archive
-echo "📦 Archiving ${APP_NAME}..."
+echo "📦 Archiving ${APP_NAME} (scheme: ${SCHEME}, v${VERSION})..."
 xcodebuild archive \
     -project "${APP_NAME}.xcodeproj" \
-    -scheme "${APP_NAME}" \
+    -scheme "${SCHEME}" \
     -configuration Release \
     -archivePath "${ARCHIVE_PATH}" \
     -derivedDataPath "${PROJECT_DIR}/temp_derived_data" \
